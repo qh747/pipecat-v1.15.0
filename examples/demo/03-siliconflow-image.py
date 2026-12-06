@@ -54,7 +54,13 @@ transport_params = {
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    imagegen = SiliconFlowImageGenService(api_key=os.environ["SILICONFLOW_API_KEY"])
+    imagegen = SiliconFlowImageGenService(
+        api_key=os.environ["SILICONFLOW_API_KEY"],
+        base_url=os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1"),
+        settings=SiliconFlowImageGenService.Settings(
+            model=os.environ.get("SILICONFLOW_MODEL", "Kwai-Kolors/Kolors"),
+        ),
+    )
 
     worker = PipelineWorker(
         Pipeline([imagegen, transport.output()]),
