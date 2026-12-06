@@ -444,7 +444,8 @@ class TestVideoJitterBuffer(unittest.IsolatedAsyncioTestCase):
             packet._data = b"x"
             pli, assembled = jitter_buffer.add(packet)
             self.assertFalse(pli)
-            frame = assembled or frame
+            # aiortc 1.17 returns every frame the packet released.
+            frame = assembled[-1] if assembled else frame
 
         self.assertIsNotNone(frame)
         self.assertEqual(len(frame.data), 300)
