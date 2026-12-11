@@ -32,6 +32,10 @@ _DEFAULT_PCM_RATE = 24000
 class SiliconFlowTTSSettings(TTSSettings):
     """Settings for the SiliconFlow text-to-speech service.
 
+    The preset voices embed their model, such as
+    ``FunAudioLLM/CosyVoice2-0.5B:alex``, so change ``voice`` together with
+    ``model``. A user-defined voice URI (``speech:...``) is also accepted.
+
     Parameters:
         speed: Speech speed from 0.25 to 4.0. ``None`` uses the API default.
         gain: Audio gain in dB from -10 to 10. ``None`` uses the API default.
