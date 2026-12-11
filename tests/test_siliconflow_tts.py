@@ -105,6 +105,23 @@ async def test_posts_expected_payload_and_headers():
 
 
 @pytest.mark.asyncio
+async def test_settings_model_and_voice_override():
+    """Model and voice settings replace the defaults."""
+    session = _FakeSession(_FakeResponse(chunks=[b"\x00\x01"]))
+    service = _service(
+        session,
+        model="fishaudio/fish-speech-1.5",
+        voice="fishaudio/fish-speech-1.5:anna",
+    )
+
+    await _frames(service)
+
+    payload = session.posts[0]["json"]
+    assert payload["model"] == "fishaudio/fish-speech-1.5"
+    assert payload["voice"] == "fishaudio/fish-speech-1.5:anna"
+
+
+@pytest.mark.asyncio
 async def test_forwards_speed_and_gain():
     """Speed and gain settings reach the request body."""
     session = _FakeSession(_FakeResponse(chunks=[b"\x00\x01"]))
