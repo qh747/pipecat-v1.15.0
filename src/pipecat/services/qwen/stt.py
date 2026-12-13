@@ -13,7 +13,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 
 from loguru import logger
@@ -30,6 +30,7 @@ from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.stt_service import WebsocketSTTService
 from pipecat.transcriptions.language import Language
+from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
@@ -71,12 +72,10 @@ _SUPPORTED_LANGUAGE_HINTS = {
 
 #: Error codes that mean the request itself is wrong, so reconnecting would
 #: fail the same way.
-_PERMANENT_ERROR_PREFIXES = (
-    "UNSUPPORTED_",
-    "INVALID_",
-    "MODEL_",
-    "AUTH_",
-    "PERMISSION_",
+_ERROR_CATEGORIES = (
+    (("AUTH_",), ErrorCategory.AUTHENTICATION),
+    (("PERMISSION_",), ErrorCategory.AUTHORIZATION),
+    (("UNSUPPORTED_", "INVALID_", "MODEL_"), ErrorCategory.INVALID_REQUEST),
 )
 
 _REGION_URL = "wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/inference"
@@ -137,8 +136,9 @@ class QwenSTTService(WebsocketSTTService):
     A provider *sentence* is not a pipecat user turn: the server ends a
     sentence after ``max_sentence_silence`` (800 ms by default) of silence,
     while turn detection stays with the pipeline's VAD and user turn
-    strategies. The internal session is called a session, not a task, since
-    "task" in pipecat refers to asyncio tasks.
+    strategies. Internal session state uses *session* terminology, since
+    "task" in pipecat refers to asyncio tasks; protocol fields keep the
+    provider's ``task`` wording (``task_id``, ``run-task``).
 
     The service requires a Bailian workspace ID; the endpoint is
     ``wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/inference``.
@@ -222,7 +222,7 @@ class QwenSTTService(WebsocketSTTService):
 
         self._task_id: str | None = None
         self._session_started = asyncio.Event()
-        self._task_finished = asyncio.Event()
+        self._session_finished = asyncio.Event()
         self._first_connect = True
         self._buffer_audio = True
         self._pending_audio = bytearray()
@@ -278,10 +278,13 @@ class QwenSTTService(WebsocketSTTService):
             and self._task_id
             and self._session_started.is_set()
         ):
-            self._task_finished.clear()
+            self._session_finished.clear()
             try:
                 await self._websocket.send(json.dumps(self._build_finish_task()))
-                await asyncio.wait_for(self._task_finished.wait(), timeout=_FINISH_TIMEOUT)
+                # A settings-driven reconnect finishes in the background; only
+                # a real stop waits for the server to confirm.
+                if not self._reconnecting:
+                    await asyncio.wait_for(self._session_finished.wait(), timeout=_FINISH_TIMEOUT)
             except TimeoutError:
                 logger.warning(f"{self}: timed out waiting for the ASR session to finish")
             except Exception as e:
@@ -292,6 +295,7 @@ class QwenSTTService(WebsocketSTTService):
             self._receive_task = None
 
         await self._disconnect_websocket()
+        self._pending_audio.clear()
 
     async def _connect_websocket(self):
         """Open the WebSocket and start a new ASR session."""
@@ -330,7 +334,8 @@ class QwenSTTService(WebsocketSTTService):
             self._websocket = None
             self._task_id = None
             self._session_started.clear()
-            self._pending_audio.clear()
+            self._session_finished.clear()
+            await self._call_event_handler("on_disconnected")
 
     async def _receive_messages(self):
         """Receive ASR events until the connection closes."""
@@ -380,7 +385,7 @@ class QwenSTTService(WebsocketSTTService):
         elif event == "task-failed":
             await self._handle_task_failed(data)
         elif event == "task-finished":
-            self._task_finished.set()
+            self._session_finished.set()
         else:
             logger.trace(f"{self}: ignoring event {event!r}")
 
@@ -448,10 +453,13 @@ class QwenSTTService(WebsocketSTTService):
         message = str(
             header.get("error_message") or payload.get("error_message") or "ASR session failed"
         )
-        permanent = code.startswith(_PERMANENT_ERROR_PREFIXES)
+        category = next(
+            (category for prefixes, category in _ERROR_CATEGORIES if code.startswith(prefixes)),
+            None,
+        )
         await self.push_error(
             f"{self}: ASR session failed ({code}): {message}",
-            force_treat_as_permanent=permanent,
+            category=category,
         )
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
@@ -536,17 +544,23 @@ class QwenSTTService(WebsocketSTTService):
             await self._request_reconnect()
         return changed
 
+    def _language_hint(self) -> str | None:
+        """The configured language when the streaming model accepts it."""
+        value = self._settings.language
+        # The official model accepts these `language_hints` values.
+        if isinstance(value, str) and value in _SUPPORTED_LANGUAGE_HINTS:
+            return value
+        return None
+
     def _frame_language(self) -> Language | None:
         """The language to report on transcripts, if a supported one is set."""
-        value = self._settings.language
-        if isinstance(value, Language):
-            return value if value.value in _SUPPORTED_LANGUAGE_HINTS else None
-        if isinstance(value, str) and value in _SUPPORTED_LANGUAGE_HINTS:
-            try:
-                return Language(value)
-            except ValueError:
-                return None
-        return None
+        hint = self._language_hint()
+        if hint is None:
+            return None
+        try:
+            return Language(hint)
+        except ValueError:
+            return None
 
     def _build_ws_url(self) -> str:
         """The WebSocket endpoint for the configured workspace and region."""
@@ -554,15 +568,22 @@ class QwenSTTService(WebsocketSTTService):
             return self._ws_url
         return _REGION_URL.format(workspace_id=self._workspace_id, region=self._region)
 
-    def _build_run_task(self) -> dict[str, Any]:
-        """Build the ``run-task`` event from the current settings."""
+    def _event(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Build an event envelope for the active session."""
         return {
             "header": {
-                "action": "run-task",
+                "action": action,
                 "task_id": self._task_id,
                 "streaming": "duplex",
             },
-            "payload": {
+            "payload": payload,
+        }
+
+    def _build_run_task(self) -> dict[str, Any]:
+        """Build the ``run-task`` event from the current settings."""
+        return self._event(
+            "run-task",
+            {
                 "task_group": "audio",
                 "task": "asr",
                 "function": "recognition",
@@ -570,38 +591,30 @@ class QwenSTTService(WebsocketSTTService):
                 "parameters": self._build_parameters(),
                 "input": self._build_input(),
             },
-        }
+        )
 
     def _build_parameters(self) -> dict[str, Any]:
         """Build the ``run-task`` parameters from the current settings."""
         s = self._settings
-        # Pass through unrecognized settings, then let declared fields win so a
-        # stray key cannot break the required parameters.
-        parameters: dict[str, Any] = dict(s.extra)
-        parameters["format"] = "pcm"
-        parameters["sample_rate"] = self.sample_rate
+        parameters: dict[str, Any] = {
+            "format": "pcm",
+            "sample_rate": self.sample_rate,
+        }
 
-        for name in (
-            "keep_dialect",
-            "vad_model",
-            "max_sentence_silence",
-            "multi_threshold_mode_enabled",
-            "speech_noise_threshold",
-            "vocabulary",
-            "vocabulary_id",
-            "heartbeat",
-        ):
-            value = getattr(s, name)
-            if is_given(value) and value is not None:
-                parameters[name] = value
+        for f in fields(s):
+            if f.name in ("model", "language", "extra") or f.name.startswith("_"):
+                continue
+            value = getattr(s, f.name)
+            if not is_given(value) or value is None:
+                continue
+            if f.name == "special_word_filter":
+                parameters[f.name] = json.dumps(value, ensure_ascii=False)
+            else:
+                parameters[f.name] = value
 
-        if is_given(s.special_word_filter) and s.special_word_filter is not None:
-            parameters["special_word_filter"] = json.dumps(
-                s.special_word_filter, ensure_ascii=False
-            )
-
-        if isinstance(s.language, str) and s.language in _SUPPORTED_LANGUAGE_HINTS:
-            parameters["language_hints"] = [s.language]
+        hint = self._language_hint()
+        if hint is not None:
+            parameters["language_hints"] = [hint]
 
         return parameters
 
@@ -611,25 +624,11 @@ class QwenSTTService(WebsocketSTTService):
 
     def _build_finish_task(self) -> dict[str, Any]:
         """Build the ``finish-task`` event for the active session."""
-        return {
-            "header": {
-                "action": "finish-task",
-                "task_id": self._task_id,
-                "streaming": "duplex",
-            },
-            "payload": {"input": {}},
-        }
+        return self._event("finish-task", {"input": {}})
 
     def _build_continue_task(self) -> dict[str, Any]:
         """Build the ``continue-task`` event that updates the context."""
-        return {
-            "header": {
-                "action": "continue-task",
-                "task_id": self._task_id,
-                "streaming": "duplex",
-            },
-            "payload": {"input": self._build_input()},
-        }
+        return self._event("continue-task", {"input": self._build_input()})
 
     def _get_websocket(self):
         """Return the current connection.

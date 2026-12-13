@@ -59,6 +59,7 @@ class _FakeBailian:
 
     results: list[dict[str, Any]] = field(default_factory=list)
     start_delay: float = 0.0
+    send_started: bool = True
     fail_code: str | None = None
     reject_status: HTTPStatus | None = None
     drop_after_audio: int | None = None
@@ -112,18 +113,19 @@ class _FakeBailian:
                 connection["run_task"] = data
                 if self.start_delay:
                     await asyncio.sleep(self.start_delay)
-                connection["order"].append("task-started")
-                await websocket.send(
-                    json.dumps(
-                        {
-                            "header": {
-                                "task_id": data["header"]["task_id"],
-                                "event": "task-started",
-                            },
-                            "payload": {},
-                        }
+                if self.send_started:
+                    connection["order"].append("task-started")
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "header": {
+                                    "task_id": data["header"]["task_id"],
+                                    "event": "task-started",
+                                },
+                                "payload": {},
+                            }
+                        )
                     )
-                )
                 for event in self.results:
                     await websocket.send(json.dumps(event))
                 if self.fail_code and not (self.fail_once and self.failed):
@@ -196,11 +198,15 @@ def test_run_task_payload_defaults():
     service._sample_rate = 16000
     service._task_id = "task"
 
-    payload = service._build_run_task()["payload"]
-    parameters = payload["parameters"]
-
-    assert payload["model"] == "qwen-audio-3.1-asr-flash-streaming"
-    assert payload["input"] == {}
+    payload = service._build_run_task()
+    assert payload["header"] == {
+        "action": "run-task",
+        "task_id": "task",
+        "streaming": "duplex",
+    }
+    assert payload["payload"]["model"] == "qwen-audio-3.1-asr-flash-streaming"
+    assert payload["payload"]["input"] == {}
+    parameters = payload["payload"]["parameters"]
     assert parameters["format"] == "pcm"
     assert parameters["sample_rate"] == 16000
     assert parameters["heartbeat"] is True
@@ -259,6 +265,11 @@ def test_build_ws_url_regions():
         service._build_ws_url() == "wss://ws-1.eu-central-1.maas.aliyuncs.com/api-ws/v1/inference"
     )
 
+    service = QwenSTTService(api_key="key", workspace_id="ws-1", region="ap-southeast-1")
+    assert (
+        service._build_ws_url() == "wss://ws-1.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference"
+    )
+
     service = QwenSTTService(
         api_key="key", workspace_id="ws-1", ws_url="ws://localhost:9999/inference"
     )
@@ -273,6 +284,10 @@ def test_language_mapping():
         settings=QwenSTTService.Settings(language=Language.ZH),
     )
     assert service._settings.language == "zh"
+    assert not isinstance(service._settings.language, Language)
+    service._sample_rate = 16000
+    service._task_id = "task"
+    assert service._build_run_task()["payload"]["parameters"]["language_hints"] == ["zh"]
 
     unsupported = QwenSTTService(
         api_key="key",
@@ -280,6 +295,9 @@ def test_language_mapping():
         settings=QwenSTTService.Settings(language=Language.KM),
     )
     assert unsupported.language_to_service_language(Language.KM) is None
+    unsupported._sample_rate = 16000
+    unsupported._task_id = "task"
+    assert "language_hints" not in unsupported._build_run_task()["payload"]["parameters"]
 
 
 @pytest.mark.asyncio
@@ -346,6 +364,9 @@ async def test_reconnect_resends_run_task_with_a_new_task_id():
     first, second = provider.connections[0]["run_task"], provider.connections[1]["run_task"]
     assert first["header"]["task_id"] != second["header"]["task_id"]
     assert service.is_usable
+    # The reconnect drops audio instead of replaying it.
+    assert service._buffer_audio is False
+    assert service._pending_audio == b""
 
 
 @pytest.mark.asyncio
@@ -370,6 +391,46 @@ def test_buffered_audio_is_capped():
     service._buffer(b"a" * 40000)
 
     assert len(service._pending_audio) == 32000
+
+
+@pytest.mark.asyncio
+async def test_buffered_audio_survives_a_failed_connect_attempt():
+    """Audio captured before a failed attempt is kept for the retry."""
+    service = QwenSTTService(api_key="key", workspace_id="workspace")
+    service._pending_audio.extend(b"abc")
+
+    await service._disconnect_websocket()
+
+    assert service._pending_audio == b"abc"
+
+
+@pytest.mark.asyncio
+async def test_on_disconnected_fires():
+    """The base-class disconnect event runs when a connection ends."""
+    service = QwenSTTService(api_key="key", workspace_id="workspace")
+    seen: list[QwenSTTService] = []
+
+    @service.event_handler("on_disconnected")
+    async def on_disconnected(stt):
+        seen.append(stt)
+
+    await service._disconnect_websocket()
+    await asyncio.sleep(0.01)
+
+    assert seen == [service]
+
+
+@pytest.mark.asyncio
+async def test_missing_task_started_reconnects(monkeypatch):
+    """A session that never starts is retried."""
+    from pipecat.services.qwen import stt as qwen_stt
+
+    monkeypatch.setattr(qwen_stt, "_SESSION_START_TIMEOUT", 0.05)
+    provider = _FakeBailian(send_started=False)
+
+    await _run(provider, frames=_audio_frames(10) + [SleepFrame(sleep=0.1)])
+
+    assert len(provider.connections) >= 2
 
 
 @pytest.mark.asyncio
