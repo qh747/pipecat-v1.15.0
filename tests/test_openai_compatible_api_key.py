@@ -62,6 +62,11 @@ PROVIDER_SERVICES = [
     TogetherLLMService,
 ]
 
+# Constructor arguments these providers require in addition to api_key.
+_EXTRA_CONSTRUCTOR_ARGS = {
+    QwenLLMService: {"workspace_id": "ws-test"},
+}
+
 # Services that may take no key: OpenAI's own read OPENAI_API_KEY by design,
 # and the rest never hand the OpenAI client a missing key.
 KEY_OPTIONAL_SERVICES = {
@@ -117,12 +122,12 @@ def test_api_key_argument_is_required(service_cls):
 @pytest.mark.parametrize("service_cls", PROVIDER_SERVICES)
 def test_missing_api_key_raises(service_cls, api_key):
     with pytest.raises(ValueError, match="requires an api_key"):
-        service_cls(api_key=api_key)
+        service_cls(api_key=api_key, **_EXTRA_CONSTRUCTOR_ARGS.get(service_cls, {}))
 
 
 @pytest.mark.parametrize("service_cls", [*PROVIDER_SERVICES, NvidiaLLMService])
 def test_explicit_api_key_is_used(service_cls):
-    service = service_cls(api_key="provider-key")
+    service = service_cls(api_key="provider-key", **_EXTRA_CONSTRUCTOR_ARGS.get(service_cls, {}))
     assert service._client.api_key == "provider-key"
 
 
