@@ -4,14 +4,17 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Qwen LLM service implementation using OpenAI-compatible interface."""
+"""Qwen LLM service implementation using Bailian's Chat Completions API."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 from loguru import logger
 
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
+
+_CHAT_BASE_URL = "https://{workspace_id}.{region}.maas.aliyuncs.com/compatible-mode/v1"
 
 
 @dataclass
@@ -22,10 +25,12 @@ class QwenLLMSettings(BaseOpenAILLMService.Settings):
 
 
 class QwenLLMService(OpenAILLMService):
-    """A service for interacting with Alibaba Cloud's Qwen LLM API using the OpenAI-compatible interface.
+    """A service for interacting with Alibaba Cloud's Qwen LLM API.
 
-    This service extends OpenAILLMService to connect to Qwen's API endpoint while
-    maintaining full compatibility with OpenAI's interface and functionality.
+    Uses Bailian's OpenAI-compatible Chat Completions endpoint. The host is
+    ``https://{workspace_id}.{region}.maas.aliyuncs.com/compatible-mode/v1``.
+    The API key must belong to the same region. When ``base_url`` is set, that
+    URL is used instead; ``workspace_id`` is still required.
     """
 
     # Qwen doesn't support the "developer" message role.
@@ -40,7 +45,16 @@ class QwenLLMService(OpenAILLMService):
         self,
         *,
         api_key: str,
-        base_url: str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        workspace_id: str,
+        region: Literal[
+            "cn-beijing",
+            "ap-southeast-1",
+            "us-east-1",
+            "eu-central-1",
+            "ap-northeast-1",
+            "cn-hongkong",
+        ] = "cn-beijing",
+        base_url: str | None = None,
         model: str | None = None,
         settings: Settings | None = None,
         **kwargs,
@@ -49,7 +63,15 @@ class QwenLLMService(OpenAILLMService):
 
         Args:
             api_key: The API key for accessing Qwen's API (DashScope API key).
-            base_url: Base URL for Qwen API. Defaults to "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".
+                The key must belong to ``region``.
+            workspace_id: Bailian workspace ID, used as the endpoint's
+                subdomain. Required even when ``base_url`` is set.
+            region: Bailian region for the workspace host. Defaults to
+                ``cn-beijing``. Allowed values are ``cn-beijing``,
+                ``ap-southeast-1``, ``us-east-1``, ``eu-central-1``,
+                ``ap-northeast-1``, and ``cn-hongkong``.
+            base_url: Complete API base URL. When set, used instead of the
+                host built from ``workspace_id`` and ``region``.
             model: The model identifier to use. Defaults to "qwen-plus".
 
                 .. deprecated:: 0.0.105
@@ -73,6 +95,9 @@ class QwenLLMService(OpenAILLMService):
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
             default_settings.apply_update(settings)
+
+        if base_url is None:
+            base_url = _CHAT_BASE_URL.format(workspace_id=workspace_id, region=region)
 
         super().__init__(api_key=api_key, base_url=base_url, settings=default_settings, **kwargs)
         logger.info(f"Initialized Qwen LLM service with model: {self._settings.model}")
