@@ -4,10 +4,21 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Unit tests for the Qwen LLM workspace endpoint."""
+"""Unit tests for the Qwen LLM service."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from pipecat.frames.frames import (
+    LLMTextFrame,
+    LLMThoughtEndFrame,
+    LLMThoughtStartFrame,
+    LLMThoughtTextFrame,
+)
+from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.qwen.llm import QwenLLMService
 
 _WORKSPACE_ID = "llm-ws-123"
@@ -62,3 +73,247 @@ def test_default_model_is_qwen_plus():
     service = QwenLLMService(api_key="test-key", workspace_id=_WORKSPACE_ID)
 
     assert service._settings.model == "qwen-plus"
+
+
+def _service(**kwargs) -> QwenLLMService:
+    """Return a Qwen service pointed at the test workspace."""
+    return QwenLLMService(api_key="test-key", workspace_id=_WORKSPACE_ID, **kwargs)
+
+
+def _extra_body(service: QwenLLMService) -> dict:
+    """Build a chat completion and return its extra_body."""
+    return service.build_chat_completion_params({"messages": []})["extra_body"]
+
+
+def test_default_request_disables_thinking():
+    """Thinking is off unless the caller asks, and no thought is preserved."""
+    extra_body = _extra_body(_service())
+
+    assert extra_body["enable_thinking"] is False
+    assert "preserve_thinking" not in extra_body
+
+
+def test_enable_thinking_sends_preserve_thinking():
+    """Thinking on also asks the model to read the previous turn's thought."""
+    service = _service(settings=QwenLLMService.Settings(enable_thinking=True))
+
+    extra_body = _extra_body(service)
+
+    assert extra_body["enable_thinking"] is True
+    assert extra_body["preserve_thinking"] is True
+
+
+def test_extra_body_overrides_enable_thinking():
+    """A caller's extra_body wins for the same key; preserve_thinking follows the setting."""
+    service = _service(
+        settings=QwenLLMService.Settings(
+            enable_thinking=True,
+            extra={"extra_body": {"enable_thinking": False}},
+        )
+    )
+
+    extra_body = _extra_body(service)
+
+    assert extra_body["enable_thinking"] is False
+    assert extra_body["preserve_thinking"] is True
+
+
+def test_model_only_update_keeps_thinking_on():
+    """A settings update that omits thinking leaves the stored value alone."""
+    service = _service(settings=QwenLLMService.Settings(enable_thinking=True))
+
+    service._settings.apply_update(QwenLLMService.Settings(model="qwen-max"))
+    extra_body = _extra_body(service)
+
+    assert service._settings.model == "qwen-max"
+    assert extra_body["enable_thinking"] is True
+    assert extra_body["preserve_thinking"] is True
+
+
+def _thought(text: str) -> LLMSpecificMessage:
+    """A Qwen thought as the assistant aggregator stores it."""
+    return LLMSpecificMessage(
+        llm="qwen",
+        message={"type": "thought", "text": text, "signature": None},
+    )
+
+
+@pytest.mark.asyncio
+async def test_thought_is_sent_back_as_reasoning_content():
+    """A stored thought is the next assistant message's reasoning, including tool calls.
+
+    The thought message itself is not a request message. A thought with no
+    following assistant message is dropped. The context is left unchanged.
+    """
+    earlier = {"role": "assistant", "content": "Earlier"}
+    greeting = {"role": "assistant", "content": "Hello"}
+    tool_call = {
+        "role": "assistant",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"},
+            }
+        ],
+    }
+    context = LLMContext(
+        messages=[
+            earlier,
+            {"role": "user", "content": "Hi"},
+            _thought("checked the calendar"),
+            _thought(" and the time"),
+            greeting,
+            _thought("need a tool"),
+            tool_call,
+            _thought("still thinking"),
+        ]
+    )
+    service = _service()
+
+    params = await service.get_llm_adapter().get_llm_invocation_params(
+        context, convert_developer_to_user=True
+    )
+    messages = params["messages"]
+
+    assert service.get_llm_adapter().id_for_llm_specific_messages == "qwen"
+    assert [message.get("role") for message in messages] == [
+        "assistant",
+        "user",
+        "assistant",
+        "assistant",
+    ]
+    assert "reasoning_content" not in messages[0]
+    assert messages[2]["reasoning_content"] == "checked the calendar and the time"
+    assert messages[2]["content"] == "Hello"
+    assert messages[3]["reasoning_content"] == "need a tool"
+    assert messages[3]["tool_calls"][0]["id"] == "call_1"
+    assert all(message.get("type") != "thought" for message in messages)
+    assert all("still thinking" not in str(message) for message in messages)
+    assert "reasoning_content" not in earlier
+    assert "reasoning_content" not in greeting
+    assert "reasoning_content" not in tool_call
+
+
+class _FakeStream:
+    """Minimal asynchronous completion stream."""
+
+    def __init__(self, chunks):
+        self._chunks = chunks
+        self.closed = False
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def close(self):
+        self.closed = True
+
+
+def _chunk(*, reasoning_content=None, content=None, tool_calls=None, model_extra=None):
+    """Build a chat completion chunk with an optional reasoning field."""
+    return SimpleNamespace(
+        usage=None,
+        model=None,
+        choices=[
+            SimpleNamespace(
+                delta=SimpleNamespace(
+                    reasoning_content=reasoning_content,
+                    content=content,
+                    tool_calls=tool_calls,
+                    model_extra=model_extra,
+                )
+            )
+        ],
+    )
+
+
+def _frame_kinds(frames) -> list:
+    """Reduce pushed frames to the thought and spoken-text sequence."""
+    kinds = []
+    for frame in frames:
+        if isinstance(frame, LLMThoughtStartFrame):
+            kinds.append(("start", frame.append_to_context, frame.llm))
+        elif isinstance(frame, LLMThoughtTextFrame):
+            kinds.append(("text", frame.text))
+        elif isinstance(frame, LLMThoughtEndFrame):
+            kinds.append("end")
+        elif isinstance(frame, LLMTextFrame):
+            kinds.append(("spoken", frame.text))
+    return kinds
+
+
+async def _run_stream(service: QwenLLMService, stream: _FakeStream) -> list:
+    """Run one completion against a fake stream and return the pushed frames."""
+    pushed = []
+
+    async def capture(frame, *args, **kwargs):
+        pushed.append(frame)
+
+    service.push_frame = capture
+    with patch.object(
+        OpenAILLMService,
+        "get_chat_completions",
+        AsyncMock(return_value=stream),
+    ):
+        await service._process_context(LLMContext(messages=[{"role": "user", "content": "Hi"}]))
+    return pushed
+
+
+@pytest.mark.asyncio
+async def test_thinking_stream_pushes_thought_frames_then_spoken_text():
+    """Reasoning is a thought; the following content is still spoken."""
+    service = _service(settings=QwenLLMService.Settings(enable_thinking=True))
+    stream = _FakeStream(
+        [
+            _chunk(reasoning_content="Let me think"),
+            _chunk(reasoning_content=None, model_extra={"reasoning_content": " harder"}),
+            _chunk(content="The answer"),
+        ]
+    )
+
+    pushed = await _run_stream(service, stream)
+
+    assert _frame_kinds(pushed) == [
+        ("start", True, "qwen"),
+        ("text", "Let me think"),
+        ("text", " harder"),
+        "end",
+        ("spoken", "The answer"),
+    ]
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_open_thought_ends_when_the_stream_ends():
+    """A thought with no spoken content still closes when the stream ends."""
+    service = _service(settings=QwenLLMService.Settings(enable_thinking=True))
+    stream = _FakeStream([_chunk(reasoning_content="Let me think")])
+
+    pushed = await _run_stream(service, stream)
+
+    assert _frame_kinds(pushed) == [
+        ("start", True, "qwen"),
+        ("text", "Let me think"),
+        "end",
+    ]
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_thinking_off_ignores_reasoning_content():
+    """With thinking off, reasoning text is not a thought and the answer is spoken."""
+    service = _service()
+    stream = _FakeStream(
+        [
+            _chunk(reasoning_content="Let me think"),
+            _chunk(content="The answer"),
+        ]
+    )
+
+    pushed = await _run_stream(service, stream)
+
+    assert _frame_kinds(pushed) == [("spoken", "The answer")]

@@ -6,22 +6,42 @@
 
 """Qwen LLM service implementation using Bailian's Chat Completions API."""
 
-from dataclasses import dataclass
-from typing import Literal
+import inspect
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from loguru import logger
+from openai.types.chat import ChatCompletionChunk
 
+from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
+from pipecat.adapters.llm.services.qwen_adapter import QwenLLMAdapter
+from pipecat.frames.frames import (
+    LLMThoughtEndFrame,
+    LLMThoughtStartFrame,
+    LLMThoughtTextFrame,
+)
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 _CHAT_BASE_URL = "https://{workspace_id}.{region}.maas.aliyuncs.com/compatible-mode/v1"
 
 
 @dataclass
 class QwenLLMSettings(BaseOpenAILLMService.Settings):
-    """Settings for QwenLLMService."""
+    """Settings for QwenLLMService.
 
-    pass
+    Parameters:
+        enable_thinking: Whether the model thinks before it answers. Off by
+            default, so the model answers immediately. A model that refuses to
+            disable thinking needs this set to ``True``. When thinking is on,
+            the thought is sent back on the next turn and billed as input
+            tokens.
+    """
+
+    enable_thinking: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class QwenLLMService(OpenAILLMService):
@@ -31,11 +51,18 @@ class QwenLLMService(OpenAILLMService):
     ``https://{workspace_id}.{region}.maas.aliyuncs.com/compatible-mode/v1``.
     The API key must belong to the same region. When ``base_url`` is set, that
     URL is used instead; ``workspace_id`` is still required.
+
+    Thinking is off unless ``enable_thinking`` is set. When it is on, the
+    model's thought is sent back on the assistant message of the next turn,
+    where it is billed as input tokens.
     """
 
     # Qwen doesn't support the "developer" message role.
     # This value is used by BaseOpenAILLMService when calling the adapter.
     supports_developer_role = False
+
+    # Copies a stored thought onto the next assistant message as reasoning_content.
+    adapter_class = QwenLLMAdapter
 
     Settings = QwenLLMSettings
     _settings: Settings
@@ -83,7 +110,7 @@ class QwenLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
         """
         # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(model="qwen-plus")
+        default_settings = self.Settings(model="qwen-plus", enable_thinking=False)
 
         # 2. Apply direct init arg overrides (deprecated)
         if model is not None:
@@ -115,3 +142,130 @@ class QwenLLMService(OpenAILLMService):
         """
         logger.debug(f"Creating Qwen client with base URL: {base_url}")
         return super().create_client(api_key, base_url, **kwargs)
+
+    def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
+        """Build parameters for a Qwen chat completion request.
+
+        ``enable_thinking`` is not an OpenAI parameter, so it is sent in
+        ``extra_body``. Thinking is off unless the caller turns it on. When
+        it is on, ``preserve_thinking`` is set so the model reads the previous
+        turn's thought. Keys already in ``extra_body``, including from
+        ``Settings.extra``, override these fields.
+
+        Args:
+            params_from_context: Parameters, derived from the LLM context, to
+                use for the chat completion. Contains messages, tools, and tool
+                choice.
+
+        Returns:
+            Dictionary of parameters for the chat completion request.
+        """
+        params = super().build_chat_completion_params(params_from_context)
+        fields: dict[str, Any] = {"enable_thinking": self._settings.enable_thinking}
+        if self._settings.enable_thinking is True:
+            fields["preserve_thinking"] = True
+        self._merge_extra_body(params, fields)
+        return params
+
+    async def get_chat_completions(self, context: LLMContext) -> AsyncIterator[ChatCompletionChunk]:
+        """Return the chat completion stream.
+
+        With thinking off, the parent stream is returned unchanged; the parent
+        loop speaks ``delta.content`` and reasoning text is ignored. With
+        thinking on, ``reasoning_content`` is pushed as thought frames before
+        that loop runs.
+
+        Args:
+            context: The LLM context for the completion request.
+
+        Returns:
+            The chat completion stream.
+        """
+        stream = await super().get_chat_completions(context)
+        if self._settings.enable_thinking is not True:
+            return stream
+        return self._handle_reasoning_content(stream)
+
+    async def _handle_reasoning_content(
+        self, stream: AsyncIterator[ChatCompletionChunk]
+    ) -> AsyncIterator[ChatCompletionChunk]:
+        """Push ``reasoning_content`` as thought frames and close the inner stream.
+
+        A thought starts at the first reasoning delta and ends when spoken
+        content or tool calls begin, or when the stream ends with the thought
+        still open. ``reasoning_content`` is read from the delta, and from
+        ``model_extra`` when that attribute is empty. The parent closes this
+        wrapper, not the OpenAI stream, so the inner stream is closed here.
+
+        Args:
+            stream: The chat completion stream from the parent service.
+
+        Yields:
+            The same chunks. Spoken ``content`` is left for the parent loop.
+        """
+        thought_open = False
+        llm_id = self.get_llm_adapter().id_for_llm_specific_messages
+        try:
+            async for chunk in stream:
+                if chunk.choices and chunk.choices[0].delta:
+                    delta = chunk.choices[0].delta
+                    reasoning = _reasoning_content(delta)
+                    if reasoning:
+                        if not thought_open:
+                            thought_open = True
+                            await self.push_frame(
+                                LLMThoughtStartFrame(append_to_context=True, llm=llm_id)
+                            )
+                        await self.push_frame(LLMThoughtTextFrame(text=reasoning))
+                    if thought_open and (
+                        getattr(delta, "content", None) or getattr(delta, "tool_calls", None)
+                    ):
+                        await self.push_frame(LLMThoughtEndFrame())
+                        thought_open = False
+                yield chunk
+        finally:
+            try:
+                if thought_open:
+                    await self.push_frame(LLMThoughtEndFrame())
+            finally:
+                await self._close_inner_stream(stream)
+
+    async def _close_inner_stream(self, stream: AsyncIterator[ChatCompletionChunk]) -> None:
+        """Close the OpenAI stream this wrapper owns.
+
+        The parent closes the wrapper, so the underlying stream is released
+        here, including when the response is cancelled early.
+
+        Args:
+            stream: The chat completion stream returned by the parent service.
+        """
+        close = getattr(stream, "close", None)
+        if close is None:
+            return
+        try:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.exception(
+                "QwenLLMService: error while closing underlying chat completion stream"
+            )
+
+
+def _reasoning_content(delta: Any) -> str | None:
+    """Return reasoning text from the delta, or from ``model_extra`` when empty.
+
+    Args:
+        delta: A streaming chat-completion delta.
+
+    Returns:
+        The reasoning text, or None when the delta has none.
+    """
+    text = getattr(delta, "reasoning_content", None)
+    if not text:
+        extra = getattr(delta, "model_extra", None)
+        if isinstance(extra, Mapping):
+            text = extra.get("reasoning_content")
+    if isinstance(text, str) and text:
+        return text
+    return None
