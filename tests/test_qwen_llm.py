@@ -104,11 +104,39 @@ def test_enable_thinking_sends_preserve_thinking():
 
 
 def test_extra_body_overrides_enable_thinking():
-    """A caller's extra_body wins for the same key; preserve_thinking follows the setting."""
+    """A caller's extra_body wins, and thinking off does not preserve a thought."""
     service = _service(
         settings=QwenLLMService.Settings(
             enable_thinking=True,
-            extra={"extra_body": {"enable_thinking": False}},
+            extra={"extra_body": {"enable_thinking": False, "result_format": "message"}},
+        )
+    )
+
+    extra_body = _extra_body(service)
+
+    assert extra_body["enable_thinking"] is False
+    assert "preserve_thinking" not in extra_body
+    assert extra_body["result_format"] == "message"
+
+
+def test_extra_body_enable_thinking_sends_preserve_thinking():
+    """Thinking turned on in extra_body also asks to read the previous thought."""
+    service = _service(
+        settings=QwenLLMService.Settings(extra={"extra_body": {"enable_thinking": True}})
+    )
+
+    extra_body = _extra_body(service)
+
+    assert extra_body["enable_thinking"] is True
+    assert extra_body["preserve_thinking"] is True
+
+
+def test_extra_body_preserve_thinking_is_kept():
+    """An explicit preserve_thinking in extra_body is the value sent."""
+    service = _service(
+        settings=QwenLLMService.Settings(
+            enable_thinking=True,
+            extra={"extra_body": {"enable_thinking": False, "preserve_thinking": True}},
         )
     )
 
@@ -116,6 +144,37 @@ def test_extra_body_overrides_enable_thinking():
 
     assert extra_body["enable_thinking"] is False
     assert extra_body["preserve_thinking"] is True
+
+
+def test_enable_thinking_wins_over_provider_thinking_default():
+    """An explicit enable_thinking stays on when the provider default is also set."""
+    service = _service(
+        settings=QwenLLMService.Settings(
+            enable_thinking=True,
+            use_provider_thinking_default=True,
+        )
+    )
+
+    extra_body = _extra_body(service)
+
+    assert extra_body["enable_thinking"] is True
+    assert extra_body["preserve_thinking"] is True
+
+
+def test_provider_thinking_default_omits_thinking_fields():
+    """use_provider_thinking_default leaves both thinking fields off the request."""
+    service = _service(settings=QwenLLMService.Settings(use_provider_thinking_default=True))
+
+    with patch("pipecat.services.llm_service.logger") as mock_logger:
+        params = service.build_chat_completion_params({"messages": []})
+        service.build_chat_completion_params({"messages": []})
+
+    extra_body = params.get("extra_body") or {}
+
+    assert "enable_thinking" not in extra_body
+    assert "preserve_thinking" not in extra_body
+    mock_logger.debug.assert_called_once()
+    assert "runs at Qwen's default" in mock_logger.debug.call_args.args[0]
 
 
 def test_model_only_update_keeps_thinking_on():

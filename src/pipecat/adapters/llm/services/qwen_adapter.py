@@ -34,7 +34,11 @@ class QwenLLMAdapter(OpenAILLMAdapter):
 
     @property
     def id_for_llm_specific_messages(self) -> str:
-        """Get the identifier used in LLMSpecificMessage instances for Qwen."""
+        """Get the identifier used in LLMSpecificMessage instances for Qwen.
+
+        Returns:
+            The string ``"qwen"``.
+        """
         return "qwen"
 
     def _from_universal_context_messages(

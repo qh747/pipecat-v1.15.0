@@ -24,7 +24,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.utils.types import NOT_GIVEN, NotGiven
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 _CHAT_BASE_URL = "https://{workspace_id}.{region}.maas.aliyuncs.com/compatible-mode/v1"
 
@@ -146,11 +146,18 @@ class QwenLLMService(OpenAILLMService):
     def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
         """Build parameters for a Qwen chat completion request.
 
-        ``enable_thinking`` is not an OpenAI parameter, so it is sent in
-        ``extra_body``. Thinking is off unless the caller turns it on. When
-        it is on, ``preserve_thinking`` is set so the model reads the previous
-        turn's thought. Keys already in ``extra_body``, including from
-        ``Settings.extra``, override these fields.
+        ``enable_thinking`` travels in ``extra_body``. When that body already
+        sets it, that value is the one sent, and ``preserve_thinking`` is added
+        as true only when the value is true and the body did not set
+        ``preserve_thinking``. When the setting ``enable_thinking`` is true and
+        the body did not set it, the request sends ``enable_thinking`` true and
+        ``preserve_thinking`` true, unless the body already set
+        ``preserve_thinking``. Otherwise the request sends the low-latency
+        default, ``enable_thinking`` false with no ``preserve_thinking``.
+        ``use_provider_thinking_default`` skips that default, so neither field
+        is added and the model runs at Qwen's own thinking default. Other keys
+        already in ``extra_body`` stay as the caller set them, including an
+        explicit ``preserve_thinking``.
 
         Args:
             params_from_context: Parameters, derived from the LLM context, to
@@ -161,10 +168,24 @@ class QwenLLMService(OpenAILLMService):
             Dictionary of parameters for the chat completion request.
         """
         params = super().build_chat_completion_params(params_from_context)
-        fields: dict[str, Any] = {"enable_thinking": self._settings.enable_thinking}
+        extra_body = params.get("extra_body")
+        if isinstance(extra_body, Mapping) and "enable_thinking" in extra_body:
+            if extra_body.get("enable_thinking") is True and "preserve_thinking" not in extra_body:
+                params["extra_body"] = {**extra_body, "preserve_thinking": True}
+            return params
+
         if self._settings.enable_thinking is True:
-            fields["preserve_thinking"] = True
-        self._merge_extra_body(params, fields)
+            self._merge_extra_body(params, {"enable_thinking": True, "preserve_thinking": True})
+            return params
+
+        self._apply_thinking_default(
+            params,
+            assert_given(self._settings.model) or "",
+            {"extra_body": {"enable_thinking": False}},
+            can_think=True,
+            provider="Qwen",
+            settings_fields="`enable_thinking`",
+        )
         return params
 
     async def get_chat_completions(self, context: LLMContext) -> AsyncIterator[ChatCompletionChunk]:
