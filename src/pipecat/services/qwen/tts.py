@@ -38,9 +38,6 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 #: PCM rates the synthesis API accepts.
 _ALLOWED_SAMPLE_RATES = frozenset({8000, 16000, 22050, 24000, 44100, 48000})
 
-#: Languages whose timestamps arrive one character at a time.
-_CHARACTER_TIMESTAMP_LANGUAGES = frozenset({"zh", "ja", "th"})
-
 #: One character of a script written without spaces between words.
 _UNSPACED_CHAR = re.compile(
     r"[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]"
@@ -69,37 +66,32 @@ _FINISH_TIMEOUT = 2.0
 def offset_word_times(
     words: list[dict[str, Any]],
     *,
-    index: int,
-    cumulative_end_ms: int,
+    received_ms: float,
     seen: int,
-) -> tuple[list[WordTime], int]:
+) -> list[WordTime]:
     """Place one sentence's new word times on the session clock.
 
-    Times are milliseconds. A sentence whose first word starts before the
-    audio already timed is sentence-relative, and those times move forward by
-    ``cumulative_end_ms``. Times that already continue past that point stay
-    where they are. Only words past ``seen`` are returned.
+    Times are milliseconds. ``received_ms`` is the PCM received before this
+    sentence. A sentence whose first word starts before that audio, and whose
+    last word does not run past it, is sentence-relative: those times move
+    forward by ``received_ms``. Times that already continue past that audio
+    stay where they are. Only words past ``seen`` are returned.
 
     Args:
         words: Provider word objects for one sentence, in order.
-        index: Sentence index within the session, starting at 0.
-        cumulative_end_ms: End of the audio already timed, in milliseconds.
-            For a sentence already in progress, pass the cumulative value from
-            before that sentence, not the value this function last returned.
+        received_ms: PCM received before this sentence, in milliseconds.
         seen: How many leading words of this sentence were already returned.
 
     Returns:
-        The new ``(word, start_seconds, end_seconds)`` entries, and the
-        cumulative end in milliseconds after this sentence.
+        The new ``(word, start_seconds, end_seconds)`` entries.
     """
     if not words:
-        return [], cumulative_end_ms
+        return []
 
     begins = [int(word["begin_time"]) for word in words]
     ends = [int(word["end_time"]) for word in words]
-    offset_ms = cumulative_end_ms if index > 0 and begins[0] < cumulative_end_ms else 0
-    cumulative = max(cumulative_end_ms, offset_ms + max(ends))
-    times: list[WordTime] = [
+    offset_ms = received_ms if begins[0] < received_ms and max(ends) <= received_ms else 0
+    return [
         (
             str(word["text"]),
             (offset_ms + int(word["begin_time"])) / 1000,
@@ -107,7 +99,6 @@ def offset_word_times(
         )
         for word in words[seen:]
     ]
-    return times, cumulative
 
 
 def _error_category(code: str) -> ErrorCategory | None:
@@ -125,23 +116,45 @@ def _single_unspaced_character(text: str) -> bool:
 
 @dataclass
 class _Session:
-    """One ``run-task`` through ``task-finished`` cycle."""
+    """One ``run-task`` through ``task-finished`` cycle.
 
-    task_id: str
+    Parameters:
+        context_id: Audio context this session plays into.
+        started: Whether ``task-started`` has been received.
+        finish_requested: Whether the turn has asked the session to close.
+        finish_sent: Whether ``finish-task`` has been queued.
+        cancel: Whether closing the session sends the cancel directive.
+        pending: Sentences held until ``task-started``, then sent in order.
+        received_audio_ms: PCM received for this session, in milliseconds.
+        sentence_offset_ms: PCM received before the sentence being timed.
+            Snapshotted at the previous ``sentence-end``. The first sentence
+            uses 0.
+        seen_words: How many words of each sentence index have been returned.
+        sentence_base_ms: Received-audio offset frozen for each sentence index
+            the first time that sentence's words arrive.
+    """
+
     context_id: str
     started: bool = False
     finish_requested: bool = False
     finish_sent: bool = False
     cancel: bool = False
     pending: list[str] = field(default_factory=list)
-    cumulative_end_ms: int = 0
+    received_audio_ms: float = 0
+    sentence_offset_ms: float = 0
     seen_words: dict[int, int] = field(default_factory=dict)
-    sentence_base_ms: dict[int, int] = field(default_factory=dict)
+    sentence_base_ms: dict[int, float] = field(default_factory=dict)
 
 
 @dataclass
 class _QueuedTurn:
-    """Text for the next session, waiting until the current one finishes."""
+    """Text for the next session, waiting until the current one finishes.
+
+    Parameters:
+        context_id: Audio context the waiting turn will play into.
+        texts: Sentences to send once the next session starts.
+        finish: Whether that session should close after those sentences.
+    """
 
     context_id: str
     texts: list[str] = field(default_factory=list)
@@ -150,7 +163,13 @@ class _QueuedTurn:
 
 @dataclass
 class _Outbound:
-    """One event to send after the session lock is released."""
+    """One event to send after the session lock is released.
+
+    Parameters:
+        event: JSON event to send to the provider.
+        usage_text: Sentence counted toward TTS usage once the event is sent.
+            None when the event does not synthesize a sentence.
+    """
 
     event: dict[str, Any]
     usage_text: str | None = None
@@ -158,7 +177,18 @@ class _Outbound:
 
 @dataclass
 class _Deferred:
-    """Audio-context work and an error to apply without holding the session lock."""
+    """Audio-context work and an error to apply without holding the session lock.
+
+    Parameters:
+        context_id: Audio context the work applies to, when there is one.
+        audio: PCM to append to that context.
+        words: Word times to record for that context.
+        by_character: Whether those words are one unspaced character each.
+        stop: Whether to append a stop frame to the context.
+        remove: Whether to remove the context after the other work.
+        error: Error text to report, when the event failed.
+        category: Permanent error category for ``error``, when it has one.
+    """
 
     context_id: str | None = None
     audio: bytes | None = None
@@ -299,21 +329,24 @@ class QwenTTSService(WebsocketTTSService):
         self._session_finished = asyncio.Event()
         self._receive_task: asyncio.Task | None = None
 
-    def language_to_service_language(self, language: Language) -> str | None:
-        """Convert a pipecat language to the value stored for ``language_hints``.
+    def can_generate_metrics(self) -> bool:
+        """Whether the service generates processing metrics.
 
-        Mandarin and English return ``None`` so the request omits
-        ``language_hints``. Any other language keeps its code, which is sent
-        as the single hint.
+        Returns:
+            True, as the service reports TTS TTFB and usage.
+        """
+        return True
+
+    def language_to_service_language(self, language: Language) -> str | None:
+        """Convert a pipecat language to the provider language code.
 
         Args:
             language: The language to convert.
 
         Returns:
-            The provider code, or ``None`` for Mandarin and English.
+            The language code. An empty value, Mandarin, and English still omit
+            ``language_hints``; that choice is made when the request is built.
         """
-        if language in (Language.ZH, Language.EN):
-            return None
         return language.value
 
     async def start(self, frame: StartFrame):
@@ -424,6 +457,8 @@ class QwenTTSService(WebsocketTTSService):
         session = self._session
         if not session or session.cancel or not audio:
             return _Deferred()
+        # 16-bit mono: two bytes per sample.
+        session.received_audio_ms += len(audio) * 1000 / (self.sample_rate * 2)
         if not self.audio_context_available(session.context_id):
             return _Deferred()
         return _Deferred(context_id=session.context_id, audio=audio)
@@ -432,7 +467,7 @@ class QwenTTSService(WebsocketTTSService):
         """Update session state for one JSON event and queue any reply."""
         header = data.get("header") or {}
         event = header.get("event")
-        if self._session and header.get("task_id") not in (None, self._session.task_id):
+        if self._session and header.get("task_id") not in (None, self._task_id):
             return _Deferred()
         if event == "task-started":
             self._on_task_started()
@@ -455,12 +490,9 @@ class QwenTTSService(WebsocketTTSService):
         if session.cancel:
             session.pending.clear()
             session.finish_requested = True
-        else:
-            pending = session.pending
-            session.pending = []
-            for text in pending:
-                self._queue_continue(text)
-        self._maybe_queue_finish()
+            self._maybe_queue_finish()
+            return
+        self._drain_pending()
 
     def _on_task_finished(self) -> _Deferred:
         """Close the session's audio context and start a session that was waiting."""
@@ -482,11 +514,13 @@ class QwenTTSService(WebsocketTTSService):
         return deferred
 
     def _plan_words(self, payload: dict[str, Any]) -> _Deferred:
-        """Record word timestamps for a sentence the provider has segmented."""
+        """Record word timestamps from a ``sentence-end`` event."""
         session = self._session
         if not session or session.cancel:
             return _Deferred()
         output = payload.get("output") or {}
+        if output.get("type") != "sentence-end":
+            return _Deferred()
         sentence = output.get("sentence") or {}
         words = sentence.get("words") or []
         if not words:
@@ -494,13 +528,12 @@ class QwenTTSService(WebsocketTTSService):
         index = int(sentence.get("index") or 0)
         base = session.sentence_base_ms.get(index)
         if base is None:
-            base = session.cumulative_end_ms
+            base = session.sentence_offset_ms
             session.sentence_base_ms[index] = base
         seen = session.seen_words.get(index, 0)
-        times, session.cumulative_end_ms = offset_word_times(
-            words, index=index, cumulative_end_ms=base, seen=seen
-        )
+        times = offset_word_times(words, received_ms=base, seen=seen)
         session.seen_words[index] = len(words)
+        session.sentence_offset_ms = session.received_audio_ms
         if not times:
             return _Deferred()
         return _Deferred(
@@ -710,8 +743,8 @@ class QwenTTSService(WebsocketTTSService):
     def _open_session(self, context_id: str):
         """Open a session for a turn. Text waits until ``task-started``."""
         self._session_finished.clear()
-        self._session = _Session(task_id=str(uuid.uuid4()), context_id=context_id)
-        self._task_id = self._session.task_id
+        self._task_id = str(uuid.uuid4())
+        self._session = _Session(context_id=context_id)
         self._outbound.append(_Outbound(self._build_run_task()))
 
     def _queue_continue(self, text: str):
@@ -719,6 +752,17 @@ class QwenTTSService(WebsocketTTSService):
         self._outbound.append(
             _Outbound(self._event("continue-task", {"input": {"text": text}}), usage_text=text)
         )
+
+    def _drain_pending(self):
+        """Send text waiting on the session, then finish it when it is ready to close."""
+        session = self._session
+        if session is None:
+            return
+        pending = session.pending
+        session.pending = []
+        for text in pending:
+            self._queue_continue(text)
+        self._maybe_queue_finish()
 
     def _maybe_queue_finish(self):
         """Queue finish-task once the session is started and its queue is empty."""
@@ -752,11 +796,9 @@ class QwenTTSService(WebsocketTTSService):
             return False
         session.finish_requested = True
         if session.started:
-            pending = session.pending
-            session.pending = []
-            for text in pending:
-                self._queue_continue(text)
-        self._maybe_queue_finish()
+            self._drain_pending()
+        else:
+            self._maybe_queue_finish()
         return session.finish_sent
 
     async def _flush_outbound(self):
@@ -793,15 +835,6 @@ class QwenTTSService(WebsocketTTSService):
         except Exception as e:
             await self.push_error(f"{self}: failed to send event: {e}", exception=e)
 
-    def _language_code(self) -> str:
-        """The stored language as a string, or empty when none is set."""
-        value = self._settings.language
-        if not is_given(value) or value is None:
-            return ""
-        if isinstance(value, Language):
-            return value.value
-        return str(value).strip()
-
     def _language_hint(self) -> str | None:
         """The ``language_hints`` entry for the stored language, if any."""
         value = self._settings.language
@@ -819,14 +852,11 @@ class QwenTTSService(WebsocketTTSService):
     def _timestamps_by_character(self, words: list[dict[str, Any]]) -> bool:
         """Whether these tokens are timed one character at a time.
 
-        Chinese, Japanese, and Thai are. Mandarin omits ``language_hints``, so
-        a Chinese sentence can still come back one character at a time when
-        ``language`` is empty. A returned token that is a single character of
-        an unspaced script takes that path too.
+        True when every meaningful token is one character of a script written
+        without spaces. Those timestamps use the per-character path. A token
+        that is punctuation only is ignored. Whole words stay on the spaced
+        path, including when Chinese arrives as words rather than characters.
         """
-        code = self._language_code()
-        if code and code.split("-")[0].lower() in _CHARACTER_TIMESTAMP_LANGUAGES:
-            return True
         tokens = []
         for word in words:
             text = str(word.get("text", "")).strip()

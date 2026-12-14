@@ -35,12 +35,12 @@ from pipecat.utils.time import seconds_to_nanoseconds
 
 
 def _sentence_end(task_id: str, words: list[dict[str, Any]], *, index: int) -> dict[str, Any]:
-    """Build a sentence-begin event carrying word timestamps."""
+    """Build a sentence-end event carrying word timestamps."""
     return {
         "header": {"task_id": task_id, "event": "result-generated"},
         "payload": {
             "output": {
-                "type": "sentence-begin",
+                "type": "sentence-end",
                 "sentence": {"index": index, "words": words},
             }
         },
@@ -257,6 +257,22 @@ def test_run_task_payload_language_and_instruction():
         assert "language_hints" not in service._build_run_task()["payload"]["parameters"]
 
 
+def test_language_to_service_language_returns_the_code():
+    """Mandarin and English are language codes, the same as any other language."""
+    service = _prepare(QwenTTSService(api_key="key", workspace_id="workspace"))
+
+    assert service.language_to_service_language(Language.ZH) == "zh"
+    assert service.language_to_service_language(Language.EN) == "en"
+    assert service.language_to_service_language(Language.JA) == "ja"
+
+
+def test_can_generate_metrics():
+    """Usage and time-to-first-byte metrics are reported for a synthesis."""
+    service = _prepare(QwenTTSService(api_key="key", workspace_id="workspace"))
+
+    assert service.can_generate_metrics() is True
+
+
 def test_build_ws_url_regions():
     """The endpoint follows the region unless a URL is given."""
     service = QwenTTSService(api_key="key", workspace_id="ws-1")
@@ -288,40 +304,53 @@ def test_finish_task_cancel_directive():
 
 
 def test_sentence_relative_word_times_are_offset():
-    """A sentence whose clock restarts is placed after the audio already timed."""
-    first, cumulative = offset_word_times(
-        [_word("你", 0, 400), _word("好", 400, 1000)],
-        index=0,
-        cumulative_end_ms=0,
+    """A sentence whose clock restarts is placed after the PCM already received."""
+    first = offset_word_times(
+        [_word("你", 0, 200), _word("好", 200, 350)],
+        received_ms=0,
         seen=0,
     )
-    second, _ = offset_word_times(
+    second = offset_word_times(
         [_word("今", 0, 300)],
-        index=1,
-        cumulative_end_ms=cumulative,
+        received_ms=1000,
         seen=0,
     )
 
-    assert first == [("你", 0.0, 0.4), ("好", 0.4, 1.0)]
+    assert first == [("你", 0.0, 0.2), ("好", 0.2, 0.35)]
     assert second == [("今", 1.0, 1.3)]
 
 
 def test_task_relative_word_times_are_not_offset():
-    """Times that already continue past the previous sentence stay as they are."""
-    _, cumulative = offset_word_times(
-        [_word("你", 0, 1000)],
-        index=0,
-        cumulative_end_ms=0,
-        seen=0,
-    )
-    second, _ = offset_word_times(
+    """Times that already continue past the received audio stay as they are."""
+    second = offset_word_times(
         [_word("今", 1000, 1400)],
-        index=1,
-        cumulative_end_ms=cumulative,
+        received_ms=400,
         seen=0,
     )
 
     assert second == [("今", 1.0, 1.4)]
+
+
+def test_times_that_straddle_received_audio_are_not_shifted():
+    """A begin before the received audio, with an end past it, stays put."""
+    times = offset_word_times(
+        [_word("今", 390, 800)],
+        received_ms=400,
+        seen=0,
+    )
+
+    assert times == [("今", 0.39, 0.8)]
+
+
+def test_later_words_append_only_the_new_ones():
+    """A later word list for the same sentence returns only words past ``seen``."""
+    times = offset_word_times(
+        [_word("你", 0, 200), _word("好", 200, 400), _word("呀", 400, 500)],
+        received_ms=0,
+        seen=2,
+    )
+
+    assert times == [("呀", 0.4, 0.5)]
 
 
 @pytest.mark.asyncio
@@ -330,8 +359,9 @@ async def test_turn_sends_one_session_per_sentence_then_finishes():
     provider = _FakeBailian(
         replies=[
             [
-                b"\x00\x00" * 8,
-                _sentence_end("", [_word("你", 0, 200), _word("好", 200, 400)], index=0),
+                # 400 ms of 24 kHz 16-bit mono PCM. The word times end earlier.
+                b"\x00" * int(24000 * 2 * 0.4),
+                _sentence_end("", [_word("你", 0, 80), _word("好", 80, 160)], index=0),
             ],
             [b"\x00\x00" * 8, _sentence_end("", [_word("今", 0, 200)], index=1)],
         ]
@@ -359,10 +389,39 @@ async def test_turn_sends_one_session_per_sentence_then_finishes():
     assert any(isinstance(frame, TTSAudioRawFrame) for frame in down)
     spoken = _spoken(down)
     assert "你" in spoken and "好" in spoken and "今" in spoken
-    # The second sentence restarts at 0 ms and is placed at 400 ms.
+    # The second sentence restarts at 0 ms. 400 ms is the first sentence's PCM.
     assert abs(_pts(down, "今") - _pts(down, "你") - seconds_to_nanoseconds(0.4)) < (
         seconds_to_nanoseconds(0.05)
     )
+
+
+@pytest.mark.asyncio
+async def test_sentence_begin_word_list_is_not_spoken():
+    """A sentence-begin word list does not become spoken text."""
+    begin = {
+        "header": {"task_id": "", "event": "result-generated"},
+        "payload": {
+            "output": {
+                "type": "sentence-begin",
+                "sentence": {
+                    "index": 0,
+                    "words": [_word("你", 0, 200), _word("好", 200, 400)],
+                },
+            }
+        },
+    }
+    provider = _FakeBailian(replies=[[b"\x00\x00" * 8, begin]])
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame("你好。", append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    # Spoken text is the original sentence, including its punctuation.
+    frames = _text_frames(down)
+    assert frames
+    assert all(not frame.includes_inter_frame_spaces for frame in frames)
+    assert _spoken(down) == "你好。"
 
 
 @pytest.mark.asyncio
@@ -558,8 +617,37 @@ async def test_continued_word_times_are_not_shifted():
     )
 
     assert any(isinstance(frame, TTSAudioRawFrame) for frame in down)
-    # 今 begins at 1000 ms, the end of the audio timed for 你.
+    # 今 begins at 1000 ms and already continues past the PCM received so far.
     assert abs(_pts(down, "今") - _pts(down, "你") - seconds_to_nanoseconds(1.0)) < (
+        seconds_to_nanoseconds(0.05)
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_clock_that_straddles_received_audio_is_not_shifted():
+    """A begin before the received PCM and an end past it stays on the session clock."""
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00" * int(24000 * 2 * 0.4),
+                _sentence_end("", [_word("你", 0, 1000)], index=0),
+            ],
+            [b"\x00\x00" * 8, _sentence_end("", [_word("今", 380, 800)], index=1)],
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("你好。今天天气不错。"),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.4),
+        ],
+    )
+
+    # 今 stays at 380 ms on the session clock.
+    assert abs(_pts(down, "今") - _pts(down, "你") - seconds_to_nanoseconds(0.38)) < (
         seconds_to_nanoseconds(0.05)
     )
 
@@ -615,6 +703,30 @@ async def test_english_word_timestamps_keep_spaces_between_words():
     assert frames
     assert all(not frame.includes_inter_frame_spaces for frame in frames)
     assert "Hello world" in _spoken(down)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["zh", "ja", "th"])
+async def test_whole_words_are_not_character_timestamped(language: str):
+    """Whole words stay spaced. The language code does not force one character at a time."""
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", [_word("你好", 0, 200), _word("世界", 200, 500)], index=0),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame("你好世界。", append_to_context=False), SleepFrame(sleep=0.4)],
+        service_kwargs={"settings": QwenTTSService.Settings(language=language)},
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    assert all(not frame.includes_inter_frame_spaces for frame in frames)
 
 
 @pytest.mark.asyncio
