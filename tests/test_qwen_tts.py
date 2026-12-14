@@ -430,6 +430,55 @@ async def test_overlapping_speak_frame_errors():
 
 
 @pytest.mark.asyncio
+async def test_speak_frame_between_turns_opens_its_own_session():
+    """A TTSSpeakFrame after a finished turn opens its own session on the same socket."""
+    provider = _FakeBailian(
+        replies=[
+            [b"\x00\x00" * 8, _sentence_end("", [_word("你", 0, 200)], index=0)],
+            [b"\x00\x00" * 8, _sentence_end("", [_word("请", 0, 200)], index=0)],
+        ]
+    )
+
+    _, _, up, provider = await _run(
+        provider,
+        [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("你好。"),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.4),
+            TTSSpeakFrame("请稍等。", append_to_context=False),
+            SleepFrame(sleep=0.4),
+        ],
+    )
+
+    assert len(provider.connections) == 1
+    messages = provider.connections[0]["messages"]
+    actions = [message["header"]["action"] for message in messages]
+    first_finish = actions.index("finish-task")
+    assert actions[: first_finish + 1] == ["run-task", "continue-task", "finish-task"]
+    first_task_id = messages[0]["header"]["task_id"]
+    assert messages[1]["header"]["task_id"] == first_task_id
+    assert messages[first_finish]["header"]["task_id"] == first_task_id
+    assert messages[first_finish]["payload"]["input"] == {}
+    assert "你好" in messages[1]["payload"]["input"]["text"]
+
+    second_run = actions.index("run-task", first_finish)
+    second_task_id = messages[second_run]["header"]["task_id"]
+    assert second_task_id != first_task_id
+    speak = next(
+        message
+        for message in messages[second_run:]
+        if message["header"]["action"] == "continue-task"
+    )
+    assert speak["header"]["task_id"] == second_task_id
+    assert "请稍等" in speak["payload"]["input"]["text"]
+    overlap = [
+        frame for frame in up if isinstance(frame, ErrorFrame) and "already open" in frame.error
+    ]
+    assert overlap == []
+
+
+@pytest.mark.asyncio
 async def test_voice_change_finishes_session_and_starts_another():
     """Changing voice finishes the open session, then the next sentence uses a new task."""
     provider = _FakeBailian(
@@ -452,16 +501,13 @@ async def test_voice_change_finishes_session_and_starts_another():
         ],
     )
 
-    run_tasks = []
-    for connection in provider.connections:
-        run_tasks.extend(connection["run_tasks"])
+    assert len(provider.connections) == 1
+    run_tasks = provider.connections[0]["run_tasks"]
     assert len(run_tasks) == 2
     assert run_tasks[0]["header"]["task_id"] != run_tasks[1]["header"]["task_id"]
     assert run_tasks[0]["payload"]["parameters"]["voice"] == "longanhuan_v3.1"
     assert run_tasks[1]["payload"]["parameters"]["voice"] == "other-voice"
-    messages = [
-        message for connection in provider.connections for message in connection["messages"]
-    ]
+    messages = provider.connections[0]["messages"]
     finish_at = next(
         index
         for index, message in enumerate(messages)
