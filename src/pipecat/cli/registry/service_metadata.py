@@ -792,7 +792,7 @@ class ServiceRegistry:
             package="pipecat-ai[qwen]",
             class_name=["QwenLLMService"],
             env_prefix="QWEN",
-            include_params=["api_key"],
+            include_params=["api_key", "workspace_id"],
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(

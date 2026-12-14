@@ -323,6 +323,7 @@ SERVICE_CONFIGS = {
     "qwen_llm": (
         "QwenLLMService(\n"
         '        api_key=os.getenv("QWEN_API_KEY"),\n'
+        '        workspace_id=os.getenv("QWEN_WORKSPACE_ID"),\n'
         "        settings=QwenLLMService.Settings(\n"
         '            model=os.getenv("QWEN_MODEL"),\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'

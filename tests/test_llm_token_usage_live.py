@@ -105,6 +105,15 @@ def _openai_compatible(module: str, cls: str, env: str, **kwargs) -> Callable[[]
     return make
 
 
+def _qwen() -> LLMService:
+    from pipecat.services.qwen.llm import QwenLLMService
+
+    return QwenLLMService(
+        api_key=os.environ["QWEN_API_KEY"],
+        workspace_id=os.environ["QWEN_WORKSPACE_ID"],
+    )
+
+
 def _openai():
     from pipecat.services.openai.llm import OpenAILLMService
 
@@ -243,7 +252,6 @@ _COMPAT_CLASSES = {
     "nvidia": "NvidiaLLMService",
     "openrouter": "OpenRouterLLMService",
     "perplexity": "PerplexityLLMService",
-    "qwen": "QwenLLMService",
     "sambanova": "SambaNovaLLMService",
     "sarvam": "SarvamLLMService",
     "smallest": "SmallestLLMService",
@@ -308,6 +316,7 @@ CASES = [
         wait=25.0,
         start_timeout=15.0,
     ),
+    _Case("qwen", ("QWEN_API_KEY", "QWEN_WORKSPACE_ID"), _qwen),
     *(_compat(name, f"{name.upper()}_API_KEY") for name in _COMPAT_CLASSES),
 ]
 
