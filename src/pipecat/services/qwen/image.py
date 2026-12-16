@@ -49,7 +49,14 @@ class QwenImageGenSettings(ImageGenSettings):
     watermark: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
     def to_parameters(self) -> dict[str, Any]:
-        """Build the parameters object, excluding unset and ``None`` values."""
+        """Build the parameters object for one generation request.
+
+        ``None`` fields are omitted. Keys in ``extra`` are included. Every
+        field must already be set; an unset field raises.
+
+        Returns:
+            The parameters object sent as ``parameters``.
+        """
         parameters: dict[str, Any] = {}
         for key in ("size", "n", "negative_prompt", "seed", "prompt_extend", "watermark"):
             value = assert_given(getattr(self, key))
