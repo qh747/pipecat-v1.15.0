@@ -4,12 +4,14 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Qwen text-to-speech service implementation.
+"""Qwen text-to-speech service implementations.
 
-Uses Alibaba Cloud Bailian's real-time Qwen-Audio-TTS WebSocket API.
+``QwenTTSService`` uses Bailian's real-time WebSocket API. ``QwenHttpTTSService``
+posts one SSE request per sentence and yields that response's PCM before returning.
 """
 
 import asyncio
+import base64
 import json
 import re
 import uuid
@@ -17,6 +19,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import aiohttp
 from loguru import logger
 from websockets.protocol import State
 
@@ -28,15 +31,20 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
 )
 from pipecat.services.settings import TTSSettings
-from pipecat.services.tts_service import WebsocketTTSService
+from pipecat.services.tts_service import TTSService, WebsocketTTSService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.context.word_timestamp_tracker import WordTime
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 
-#: PCM rates the synthesis API accepts.
+#: PCM rates the WebSocket synthesis API accepts.
 _ALLOWED_SAMPLE_RATES = frozenset({8000, 16000, 22050, 24000, 44100, 48000})
+
+#: PCM rates the HTTP synthesis API accepts. It adds 12000 Hz.
+_HTTP_SAMPLE_RATES = _ALLOWED_SAMPLE_RATES | {12000}
+
+_HTTP_SYNTHESIS_PATH = "/services/audio/tts/SpeechSynthesizer"
 
 #: One character of a script written without spaces between words.
 _UNSPACED_CHAR = re.compile(
@@ -112,6 +120,24 @@ def _error_category(code: str) -> ErrorCategory | None:
 def _single_unspaced_character(text: str) -> bool:
     """Whether ``text`` is one character of a script written without spaces."""
     return len(text) == 1 and _UNSPACED_CHAR.fullmatch(text) is not None
+
+
+def _language_hint_value(language: Language | str | None | NotGiven) -> str | None:
+    """The ``language_hints`` entry for a stored language, if one is sent.
+
+    An empty value, Mandarin, and English omit the field. Any other value is
+    sent unchanged, including a dialect code such as ``zh-sh``.
+    """
+    if not is_given(language) or language is None:
+        return None
+    if isinstance(language, Language):
+        if language in (Language.ZH, Language.EN):
+            return None
+        return language.value
+    text = str(language).strip()
+    if not text or text.lower() in {"zh", "en"}:
+        return None
+    return text
 
 
 @dataclass
@@ -837,17 +863,7 @@ class QwenTTSService(WebsocketTTSService):
 
     def _language_hint(self) -> str | None:
         """The ``language_hints`` entry for the stored language, if any."""
-        value = self._settings.language
-        if not is_given(value) or value is None:
-            return None
-        if isinstance(value, Language):
-            if value in (Language.ZH, Language.EN):
-                return None
-            return value.value
-        text = str(value).strip()
-        if not text or text.lower() in {"zh", "en"}:
-            return None
-        return text
+        return _language_hint_value(self._settings.language)
 
     def _timestamps_by_character(self, words: list[dict[str, Any]]) -> bool:
         """Whether these tokens are timed one character at a time.
@@ -919,3 +935,205 @@ class QwenTTSService(WebsocketTTSService):
                 audio.
         """
         return self._event("finish-task", {"input": {"directive": "cancel"} if cancel else {}})
+
+
+def _pcm_from_sse_event(raw: str) -> tuple[bytes | None, bool]:
+    """Return one event's PCM and whether the synthesis stream has stopped."""
+    data_lines = [line[5:].lstrip() for line in raw.split("\n") if line.startswith("data:")]
+    if not data_lines:
+        return None, False
+    try:
+        data = json.loads("\n".join(data_lines))
+    except json.JSONDecodeError:
+        return None, False
+    if not isinstance(data, dict):
+        return None, False
+    output = data.get("output")
+    output = output if isinstance(output, dict) else {}
+    audio = output.get("audio")
+    audio = audio if isinstance(audio, dict) else {}
+    encoded = audio.get("data") or ""
+    pcm = base64.b64decode(encoded) if encoded else b""
+    return (pcm or None), output.get("finish_reason") == "stop"
+
+
+async def _pcm_chunks(response: aiohttp.ClientResponse) -> AsyncGenerator[bytes, None]:
+    """Yield PCM from an SSE body, stopping at ``finish_reason`` ``stop``."""
+    buffer = ""
+    async for chunk in response.content:
+        buffer += chunk.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        while "\n\n" in buffer:
+            raw, buffer = buffer.split("\n\n", 1)
+            pcm, stopped = _pcm_from_sse_event(raw)
+            if pcm:
+                yield pcm
+            if stopped:
+                return
+    pcm, _stopped = _pcm_from_sse_event(buffer)
+    if pcm:
+        yield pcm
+
+
+class QwenHttpTTSService(TTSService):
+    """Text-to-speech through Bailian's non-realtime Qwen-Audio-TTS HTTP API.
+
+    :meth:`run_tts` posts one Server-Sent Events request and yields each PCM
+    chunk from that response before it returns. The endpoint is
+    ``https://{workspace_id}.{region}.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer``.
+
+    Settings are :class:`QwenTTSSettings`. ``language`` is sent as
+    ``language_hints``, with the same omissions as :class:`QwenTTSService`.
+    """
+
+    Settings = QwenTTSSettings
+    _settings: Settings
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        workspace_id: str,
+        region: Literal["cn-beijing", "ap-southeast-1", "eu-central-1"] = "cn-beijing",
+        aiohttp_session: aiohttp.ClientSession | None = None,
+        sample_rate: int | None = None,
+        settings: Settings | None = None,
+        **kwargs,
+    ):
+        """Initialize the Qwen HTTP TTS service.
+
+        Args:
+            api_key: Bailian API key. The key must belong to ``region``.
+            workspace_id: Bailian workspace ID, used as the endpoint's subdomain.
+            region: Bailian region. Defaults to ``cn-beijing``.
+            aiohttp_session: Shared aiohttp session. When omitted, the service
+                creates and owns its own session.
+            sample_rate: Output sample rate in Hz. If None, uses the pipeline
+                sample rate. Must be one of 8000, 12000, 16000, 22050, 24000,
+                44100, or 48000.
+            settings: Runtime-updatable settings.
+            **kwargs: Additional arguments passed to
+                :class:`~pipecat.services.tts_service.TTSService`.
+        """
+        default_settings = self.Settings(
+            model="qwen-audio-3.1-tts-flash",
+            voice="longanhuan_v3.1",
+            language=None,
+            instruction=None,
+            volume=50,
+            rate=1.0,
+            pitch=1.0,
+        )
+        if settings is not None:
+            default_settings.apply_update(settings)
+
+        super().__init__(
+            sample_rate=sample_rate,
+            push_start_frame=True,
+            push_stop_frames=True,
+            settings=default_settings,
+            **kwargs,
+        )
+
+        self._api_key = api_key
+        self._workspace_id = workspace_id
+        self._region = region
+        self._session = aiohttp_session
+        self._owns_session = aiohttp_session is None
+
+    def can_generate_metrics(self) -> bool:
+        """Whether the service generates processing metrics.
+
+        Returns:
+            True, as the service reports TTS usage.
+        """
+        return True
+
+    @traced_tts
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+        """Synthesize one sentence and yield its PCM before returning.
+
+        Args:
+            text: The sentence to synthesize.
+            context_id: The audio context the frames belong to.
+
+        Yields:
+            PCM frames for the sentence, or an error frame when the request fails.
+        """
+        if self.sample_rate not in _HTTP_SAMPLE_RATES:
+            yield ErrorFrame(error=f"{self}: sample rate {self.sample_rate} Hz is not supported")
+            return
+        try:
+            session = self._session_or_create()
+            async with session.post(
+                self._synthesis_url(),
+                json=self._request_body(text),
+                headers={
+                    "Authorization": f"Bearer {self._api_key}",
+                    "Content-Type": "application/json",
+                    "X-DashScope-SSE": "enable",
+                },
+            ) as response:
+                if response.status != 200:
+                    message = await response.text()
+                    yield ErrorFrame(
+                        error=f"{self}: speech synthesis error ({response.status}): {message}"
+                    )
+                    return
+                async for pcm in _pcm_chunks(response):
+                    yield TTSAudioRawFrame(
+                        audio=pcm,
+                        sample_rate=self.sample_rate,
+                        num_channels=1,
+                        context_id=context_id,
+                    )
+            await self.start_tts_usage_metrics(text)
+        except Exception as e:
+            yield ErrorFrame(error=f"{self}: speech synthesis error: {e}", exception=e)
+
+    async def cleanup(self):
+        """Close the internal aiohttp session at teardown."""
+        await super().cleanup()
+        await self._close_session()
+
+    def _synthesis_url(self) -> str:
+        """The SpeechSynthesizer URL for the configured workspace and region."""
+        return (
+            f"https://{self._workspace_id}.{self._region}.maas.aliyuncs.com/api/v1"
+            f"{_HTTP_SYNTHESIS_PATH}"
+        )
+
+    def _request_body(self, text: str) -> dict[str, Any]:
+        """The JSON body for one sentence."""
+        speech: dict[str, Any] = {
+            "text": text,
+            "voice": self._settings.voice,
+            "format": "pcm",
+            "sample_rate": self.sample_rate,
+            "volume": self._settings.volume,
+            "rate": self._settings.rate,
+            "pitch": self._settings.pitch,
+        }
+        hint = _language_hint_value(self._settings.language)
+        if hint is not None:
+            speech["language_hints"] = [hint]
+        instruction = self._settings.instruction
+        if is_given(instruction) and instruction:
+            speech["instruction"] = instruction
+        return {"model": str(self._settings.model), "input": speech}
+
+    def _session_or_create(self) -> aiohttp.ClientSession:
+        """Return the shared session, creating one when the service owns it."""
+        if self._session is None:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
+    async def _close_session(self):
+        if not self._owns_session or self._session is None:
+            return
+        try:
+            if not self._session.closed:
+                await self._session.close()
+        except Exception:
+            pass
+        finally:
+            self._session = None
