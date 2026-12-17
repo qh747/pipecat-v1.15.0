@@ -41,7 +41,7 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 #: PCM rates the WebSocket synthesis API accepts.
 _ALLOWED_SAMPLE_RATES = frozenset({8000, 16000, 22050, 24000, 44100, 48000})
 
-#: PCM rates the HTTP synthesis API accepts. It adds 12000 Hz.
+#: PCM rates the HTTP SpeechSynthesizer accepts.
 _HTTP_SAMPLE_RATES = _ALLOWED_SAMPLE_RATES | {12000}
 
 _HTTP_SYNTHESIS_PATH = "/services/audio/tts/SpeechSynthesizer"
@@ -228,16 +228,14 @@ class _Deferred:
 
 @dataclass
 class QwenTTSSettings(TTSSettings):
-    """Settings for :class:`QwenTTSService`.
+    """Synthesis settings for Qwen text-to-speech.
 
-    ``model``, ``voice``, and ``language`` come from
+    :class:`QwenTTSService` and :class:`QwenHttpTTSService` both send these
+    fields. ``model``, ``voice``, and ``language`` come from
     :class:`~pipecat.services.settings.TTSSettings`. ``language`` is sent as
     the provider's ``language_hints`` list. An empty value, Mandarin (``zh``),
     and English (``en``) omit that field. Any other value is sent unchanged,
     including a dialect code such as ``zh-sh``.
-
-    Every field here is a ``run-task`` parameter. Changing one lets the
-    current session finish, then opens a session with the new values.
 
     Parameters:
         instruction: Natural-language direction for emotion or style. Empty
@@ -253,12 +251,27 @@ class QwenTTSSettings(TTSSettings):
     pitch: float | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
+def _default_tts_settings() -> QwenTTSSettings:
+    """The synthesis settings both Qwen TTS services start with."""
+    return QwenTTSSettings(
+        model="qwen-audio-3.1-tts-flash",
+        voice="longanhuan_v3.1",
+        language=None,
+        instruction=None,
+        volume=50,
+        rate=1.0,
+        pitch=1.0,
+    )
+
+
 class QwenTTSService(WebsocketTTSService):
     """Text-to-speech service using Bailian's real-time Qwen-Audio-TTS API.
 
     One bot turn is one provider session. ``run-task`` opens the session when
     the first sentence arrives, each aggregated sentence is a ``continue-task``,
-    and ``finish-task`` closes it. The WebSocket stays up for the life of the
+    and ``finish-task`` closes it. Changing a :class:`QwenTTSSettings` field
+    lets the current session finish, then opens the next one with the new
+    values. The WebSocket stays up for the life of the
     service; the next turn uses a new ``task_id`` on that same socket. Internal
     state uses *session* for one synthesis, since "task" in pipecat is an
     asyncio task. Protocol fields keep the provider's ``task`` wording
@@ -319,15 +332,7 @@ class QwenTTSService(WebsocketTTSService):
             **kwargs: Additional arguments passed to
                 :class:`~pipecat.services.tts_service.WebsocketTTSService`.
         """
-        default_settings = self.Settings(
-            model="qwen-audio-3.1-tts-flash",
-            voice="longanhuan_v3.1",
-            language=None,
-            instruction=None,
-            volume=50,
-            rate=1.0,
-            pitch=1.0,
-        )
+        default_settings = _default_tts_settings()
         if settings is not None:
             default_settings.apply_update(settings)
 
@@ -861,10 +866,6 @@ class QwenTTSService(WebsocketTTSService):
         except Exception as e:
             await self.push_error(f"{self}: failed to send event: {e}", exception=e)
 
-    def _language_hint(self) -> str | None:
-        """The ``language_hints`` entry for the stored language, if any."""
-        return _language_hint_value(self._settings.language)
-
     def _timestamps_by_character(self, words: list[dict[str, Any]]) -> bool:
         """Whether these tokens are timed one character at a time.
 
@@ -909,7 +910,7 @@ class QwenTTSService(WebsocketTTSService):
             "pitch": self._settings.pitch,
             "word_timestamp_enabled": True,
         }
-        hint = self._language_hint()
+        hint = _language_hint_value(self._settings.language)
         if hint is not None:
             parameters["language_hints"] = [hint]
         instruction = self._settings.instruction
@@ -958,7 +959,11 @@ def _pcm_from_sse_event(raw: str) -> tuple[bytes | None, bool]:
 
 
 async def _pcm_chunks(response: aiohttp.ClientResponse) -> AsyncGenerator[bytes, None]:
-    """Yield PCM from an SSE body, stopping at ``finish_reason`` ``stop``."""
+    """Yield PCM from an SSE body.
+
+    The body has to include an event whose ``finish_reason`` is ``stop``.
+    A body that ends without one raises ``RuntimeError``.
+    """
     buffer = ""
     async for chunk in response.content:
         buffer += chunk.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -969,9 +974,11 @@ async def _pcm_chunks(response: aiohttp.ClientResponse) -> AsyncGenerator[bytes,
                 yield pcm
             if stopped:
                 return
-    pcm, _stopped = _pcm_from_sse_event(buffer)
+    pcm, stopped = _pcm_from_sse_event(buffer)
     if pcm:
         yield pcm
+    if not stopped:
+        raise RuntimeError("speech synthesis ended before finish_reason stop")
 
 
 class QwenHttpTTSService(TTSService):
@@ -1014,15 +1021,7 @@ class QwenHttpTTSService(TTSService):
             **kwargs: Additional arguments passed to
                 :class:`~pipecat.services.tts_service.TTSService`.
         """
-        default_settings = self.Settings(
-            model="qwen-audio-3.1-tts-flash",
-            voice="longanhuan_v3.1",
-            language=None,
-            instruction=None,
-            volume=50,
-            rate=1.0,
-            pitch=1.0,
-        )
+        default_settings = _default_tts_settings()
         if settings is not None:
             default_settings.apply_update(settings)
 

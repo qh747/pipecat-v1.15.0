@@ -159,6 +159,20 @@ async def test_pcm_chunks_yield_in_order_through_the_stop_event():
 
 
 @pytest.mark.asyncio
+async def test_a_stream_that_ends_without_stop_is_an_error():
+    """run_tts does not finish successfully unless finish_reason is stop."""
+    session = MagicMock()
+    _mock_post(session, _sse(_synthesis(b"\x01\x00")))
+
+    frames = await _frames(_service(session))
+
+    assert any(isinstance(frame, TTSAudioRawFrame) for frame in frames)
+    errors = [frame for frame in frames if isinstance(frame, ErrorFrame)]
+    assert len(errors) == 1
+    assert "finish_reason" in errors[0].error
+
+
+@pytest.mark.asyncio
 async def test_http_error_yields_an_error_frame():
     """A non-200 response becomes an ErrorFrame and the body is not read as audio."""
     session = MagicMock()
