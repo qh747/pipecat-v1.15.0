@@ -93,6 +93,59 @@ def test_default_request_disables_thinking():
     assert "preserve_thinking" not in extra_body
 
 
+def test_default_request_disables_web_search():
+    """Web search is off unless the caller asks."""
+    extra_body = _extra_body(_service())
+
+    assert extra_body["enable_search"] is False
+
+
+def test_enable_search_sends_web_search_on():
+    """Turning web search on sends enable_search and leaves thinking off."""
+    service = _service(settings=QwenLLMService.Settings(enable_search=True))
+
+    extra_body = _extra_body(service)
+
+    assert extra_body["enable_search"] is True
+    assert extra_body["enable_thinking"] is False
+
+
+def test_enable_thinking_and_search_are_both_sent():
+    """Thinking and web search can be on in the same request."""
+    service = _service(settings=QwenLLMService.Settings(enable_thinking=True, enable_search=True))
+
+    extra_body = _extra_body(service)
+
+    assert extra_body["enable_thinking"] is True
+    assert extra_body["preserve_thinking"] is True
+    assert extra_body["enable_search"] is True
+
+
+def test_extra_body_overrides_enable_search():
+    """A caller's extra_body wins over Settings.enable_search."""
+    service = _service(
+        settings=QwenLLMService.Settings(
+            enable_search=True,
+            extra={"extra_body": {"enable_search": False}},
+        )
+    )
+
+    extra_body = _extra_body(service)
+
+    assert extra_body["enable_search"] is False
+
+
+def test_model_only_update_keeps_web_search_on():
+    """A settings update that omits web search leaves the stored value alone."""
+    service = _service(settings=QwenLLMService.Settings(enable_search=True))
+
+    service._settings.apply_update(QwenLLMService.Settings(model="qwen-max"))
+    extra_body = _extra_body(service)
+
+    assert service._settings.model == "qwen-max"
+    assert extra_body["enable_search"] is True
+
+
 def test_enable_thinking_sends_preserve_thinking():
     """Thinking on also asks the model to read the previous turn's thought."""
     service = _service(settings=QwenLLMService.Settings(enable_thinking=True))

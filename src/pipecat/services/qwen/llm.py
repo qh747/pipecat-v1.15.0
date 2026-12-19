@@ -39,9 +39,13 @@ class QwenLLMSettings(BaseOpenAILLMService.Settings):
             disable thinking needs this set to ``True``. When thinking is on,
             the thought is sent back on the next turn and billed as input
             tokens.
+        enable_search: Whether the model may search the web before answering.
+            Off by default. When on, Bailian decides whether a query needs
+            search. Search adds latency and input tokens.
     """
 
     enable_thinking: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_search: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class QwenLLMService(OpenAILLMService):
@@ -55,6 +59,9 @@ class QwenLLMService(OpenAILLMService):
     Thinking is off unless ``enable_thinking`` is set. When it is on, the
     model's thought is sent back on the assistant message of the next turn,
     where it is billed as input tokens.
+
+    Web search is off unless ``enable_search`` is set. When it is on, the model
+    may search the web before answering. Search adds latency and input tokens.
     """
 
     # Qwen doesn't support the "developer" message role.
@@ -110,7 +117,11 @@ class QwenLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
         """
         # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(model="qwen-plus", enable_thinking=False)
+        default_settings = self.Settings(
+            model="qwen-plus",
+            enable_thinking=False,
+            enable_search=False,
+        )
 
         # 2. Apply direct init arg overrides (deprecated)
         if model is not None:
@@ -159,6 +170,10 @@ class QwenLLMService(OpenAILLMService):
         already in ``extra_body`` stay as the caller set them, including an
         explicit ``preserve_thinking``.
 
+        ``enable_search`` also travels in ``extra_body``. The request always
+        sends the stored value, true or false. A value already in
+        ``extra_body`` wins over ``Settings.enable_search``.
+
         Args:
             params_from_context: Parameters, derived from the LLM context, to
                 use for the chat completion. Contains messages, tools, and tool
@@ -172,20 +187,18 @@ class QwenLLMService(OpenAILLMService):
         if isinstance(extra_body, Mapping) and "enable_thinking" in extra_body:
             if extra_body.get("enable_thinking") is True and "preserve_thinking" not in extra_body:
                 params["extra_body"] = {**extra_body, "preserve_thinking": True}
-            return params
-
-        if self._settings.enable_thinking is True:
+        elif self._settings.enable_thinking is True:
             self._merge_extra_body(params, {"enable_thinking": True, "preserve_thinking": True})
-            return params
-
-        self._apply_thinking_default(
-            params,
-            assert_given(self._settings.model) or "",
-            {"extra_body": {"enable_thinking": False}},
-            can_think=True,
-            provider="Qwen",
-            settings_fields="`enable_thinking`",
-        )
+        else:
+            self._apply_thinking_default(
+                params,
+                assert_given(self._settings.model) or "",
+                {"extra_body": {"enable_thinking": False}},
+                can_think=True,
+                provider="Qwen",
+                settings_fields="`enable_thinking`",
+            )
+        self._merge_extra_body(params, {"enable_search": self._settings.enable_search})
         return params
 
     async def get_chat_completions(self, context: LLMContext) -> AsyncIterator[ChatCompletionChunk]:
