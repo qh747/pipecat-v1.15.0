@@ -136,13 +136,240 @@ async def get_current_weather(params: FunctionCallParams, location: str, format:
         )
 
 
-async def get_restaurant_recommendation(params: FunctionCallParams, location: str):
-    """获取餐厅推荐。
+OSM_HEADERS = {"User-Agent": "pipecat-qwen-function-calling-example/1.0"}
+MAP_TIMEOUT = aiohttp.ClientTimeout(total=10)
+PHOTON_SEARCH_URL = "https://photon.komoot.io/api/"
+PHOTON_REVERSE_URL = "https://photon.komoot.io/reverse"
+DINING_AMENITIES = ("restaurant", "fast_food", "cafe")
+GENERIC_PLACE_NAMES = {"餐厅", "饭店", "咖啡", "咖啡馆", "咖啡店", "快餐"}
+CUISINE_TAGS = {
+    "川菜": ("sichuan", "szechuan"),
+    "四川菜": ("sichuan", "szechuan"),
+    "火锅": ("hotpot",),
+    "咖啡": ("coffee_shop", "coffee"),
+    "咖啡馆": ("coffee_shop", "coffee"),
+    "粤菜": ("cantonese",),
+    "日料": ("japanese", "sushi"),
+    "日本菜": ("japanese", "sushi"),
+    "寿司": ("sushi",),
+    "烧烤": ("barbecue", "bbq"),
+    "面": ("noodle",),
+    "面条": ("noodle",),
+    "披萨": ("pizza",),
+    "清真": ("halal",),
+    "素食": ("vegetarian", "vegan"),
+}
+CUISINE_NAME_ALIASES = {
+    "火锅": ("火锅", "涮肉", "涮锅"),
+    "咖啡": ("咖啡",),
+    "咖啡馆": ("咖啡",),
+}
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= char <= "\u9fff" for char in text)
+
+
+def _search_radius_km(place: dict) -> float:
+    place_type = place.get("type") or ""
+    if place_type in {"city", "county", "state", "country"}:
+        return 3.0
+    if place_type in {"district", "locality"}:
+        return 2.0
+    return 0.8
+
+
+def _display_name(tags: dict) -> str:
+    for key in ("name:zh", "name:zh-Hans", "name"):
+        value = tags.get(key)
+        if value:
+            return value
+    return ""
+
+
+def _has_chinese_name(tags: dict) -> bool:
+    if tags.get("name:zh") or tags.get("name:zh-Hans"):
+        return True
+    return _has_cjk(tags.get("name") or "")
+
+
+def _is_specific_name(tags: dict) -> bool:
+    name = _display_name(tags)
+    return bool(name) and name not in GENERIC_PLACE_NAMES
+
+
+def _address(tags: dict) -> str | None:
+    street = tags.get("addr:street")
+    number = tags.get("addr:housenumber")
+    if street and number:
+        return f"{street}{number}号"
+    return street or tags.get("addr:full")
+
+
+def _matches_cuisine(tags: dict, cuisine: str) -> bool:
+    needle = cuisine.strip()
+    if not needle:
+        return True
+    names = " ".join(
+        value
+        for value in (tags.get("name"), tags.get("name:zh"), tags.get("name:zh-Hans"))
+        if value
+    )
+    if needle in names:
+        return True
+    if any(alias in names for alias in CUISINE_NAME_ALIASES.get(needle, ())):
+        return True
+    osm_cuisine = (tags.get("cuisine") or "").lower()
+    if needle.lower() in osm_cuisine:
+        return True
+    if any(tag in osm_cuisine for tag in CUISINE_TAGS.get(needle, ())):
+        return True
+    return needle in ("咖啡", "咖啡馆", "咖啡店") and tags.get("amenity") == "cafe"
+
+
+def _feature_tags(feature: dict) -> dict:
+    props = feature.get("properties") or {}
+    extra = props.get("extra") or {}
+    tags = {
+        "name": props.get("name"),
+        "amenity": props.get("osm_value") if props.get("osm_key") == "amenity" else None,
+        "cuisine": extra.get("cuisine"),
+        "addr:street": props.get("street"),
+        "addr:housenumber": props.get("housenumber"),
+    }
+    return {key: value for key, value in tags.items() if value}
+
+
+def _named_elements(elements: list) -> list:
+    return [element for element in elements if _is_specific_name(element.get("tags") or {})]
+
+
+def _pick_place(elements: list, cuisine: str | None, exclude: str | None) -> dict | None:
+    candidates = _named_elements(elements)
+    if cuisine:
+        candidates = [
+            element
+            for element in candidates
+            if _matches_cuisine(element.get("tags") or {}, cuisine)
+        ]
+    if exclude:
+        candidates = [
+            element
+            for element in candidates
+            if _display_name(element.get("tags") or {}) != exclude
+            and (element.get("tags") or {}).get("name") != exclude
+        ]
+    chinese = [element for element in candidates if _has_chinese_name(element.get("tags") or {})]
+    chosen = chinese or candidates
+    return chosen[0] if chosen else None
+
+
+async def _geocode_place(session: aiohttp.ClientSession, location: str) -> dict | None:
+    async with session.get(
+        PHOTON_SEARCH_URL,
+        params={"q": location, "limit": 1},
+        headers=OSM_HEADERS,
+        timeout=MAP_TIMEOUT,
+    ) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"Photon HTTP {resp.status}")
+        data = await resp.json()
+    features = data.get("features") or []
+    if not features:
+        return None
+    feature = features[0]
+    coordinates = (feature.get("geometry") or {}).get("coordinates") or []
+    if len(coordinates) < 2:
+        return None
+    props = feature.get("properties") or {}
+    return {
+        "lon": coordinates[0],
+        "lat": coordinates[1],
+        "type": props.get("type"),
+        "name": props.get("name") or location,
+    }
+
+
+async def _fetch_nearby_places(
+    session: aiohttp.ClientSession, latitude: float, longitude: float, radius_km: float
+) -> list:
+    params = [
+        ("lat", str(latitude)),
+        ("lon", str(longitude)),
+        ("limit", "50"),
+        ("radius", str(radius_km)),
+        *(("osm_tag", f"amenity:{amenity}") for amenity in DINING_AMENITIES),
+    ]
+    async with session.get(
+        PHOTON_REVERSE_URL,
+        params=params,
+        headers=OSM_HEADERS,
+        timeout=MAP_TIMEOUT,
+    ) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"Photon HTTP {resp.status}")
+        data = await resp.json()
+    return [{"tags": _feature_tags(feature)} for feature in data.get("features") or []]
+
+
+async def get_restaurant_recommendation(
+    params: FunctionCallParams,
+    location: str,
+    cuisine: str | None = None,
+    exclude: str | None = None,
+):
+    """按地点推荐一家餐厅、快餐店或咖啡店。
 
     Args:
-        location: 城市名称，例如“北京”。
+        location: 地点，可以是城市、区、商圈或地标，例如“北京”或“王府井”。
+        cuisine: 可选的菜系或口味，例如“川菜”“烤鸭”“咖啡”。
+        exclude: 可选。上一轮已经推荐过、这次需要避开的店名。
     """
-    await params.result_callback({"name": "The Golden Dragon"})
+    try:
+        async with aiohttp.ClientSession() as session:
+            place = await _geocode_place(session, location)
+            if place is None:
+                await params.result_callback(
+                    {"error": f"找不到地点 {location}，请让用户确认地点名称。"}
+                )
+                return
+
+            latitude = float(place["lat"])
+            longitude = float(place["lon"])
+            radius_km = _search_radius_km(place)
+            elements = await _fetch_nearby_places(session, latitude, longitude, radius_km)
+            if not _named_elements(elements):
+                elements = await _fetch_nearby_places(session, latitude, longitude, radius_km * 2)
+
+        chosen = _pick_place(elements, cuisine, exclude)
+        if chosen is None:
+            detail = f"{location}附近"
+            if cuisine:
+                detail += f"没有找到符合“{cuisine}”的就餐地点"
+            else:
+                detail += "没有找到带店名的餐厅、快餐店或咖啡店"
+            await params.result_callback(
+                {"error": f"{detail}。请让用户换个地点或条件，不要猜测店名。"}
+            )
+            return
+
+        tags = chosen.get("tags") or {}
+        result = {
+            "name": _display_name(tags),
+            "location": location,
+            "source": "openstreetmap",
+        }
+        if tags.get("cuisine"):
+            result["cuisine"] = tags["cuisine"]
+        address = _address(tags)
+        if address:
+            result["address"] = address
+        await params.result_callback(result)
+    except Exception as e:
+        detail = str(e) or type(e).__name__
+        await params.result_callback(
+            {"error": f"餐厅检索暂时不可用：{detail}。请如实告诉用户稍后再试，不要猜测店名。"}
+        )
 
 
 # We use lambdas to defer transport parameter creation until the transport
@@ -205,6 +432,8 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
                 "你是一个语音对话中的有用助手。"
                 "你的回答将被大声说出，因此避免使用表情符号、项目符号或其他无法朗读的格式。"
                 "以富有创意、实事求是、有帮助且简短的方式回应用户所说的话。"
+                "用户询问天气时必须调用 get_current_weather，询问吃饭、餐厅、快餐或咖啡时必须调用 get_restaurant_recommendation。"
+                "只根据工具返回的结果回答。工具返回 error 时，如实告诉用户暂时查不到或需要确认地点，不要猜测天气或店名。"
             ),
         ),
     )
