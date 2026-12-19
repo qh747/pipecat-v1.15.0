@@ -148,27 +148,27 @@ DISTRICT_RADIUS_M = "5000"
 LANDMARK_RADIUS_M = "1500"
 
 
-def _amap_value(value: object) -> str:
+def _amap_text(value: object) -> str:
     if value is None or isinstance(value, list):
         return ""
     return str(value).strip()
 
 
 def _is_city_place(geocode: dict) -> bool:
-    level = _amap_value(geocode.get("level"))
+    level = _amap_text(geocode.get("level"))
     if level == "市":
         return True
     if level == "省":
-        return _amap_value(geocode.get("province")) in MUNICIPALITY_NAMES
+        return _amap_text(geocode.get("province")) in MUNICIPALITY_NAMES
     return False
 
 
 def _city_region(geocode: dict) -> str:
-    return _amap_value(geocode.get("city")) or _amap_value(geocode.get("province"))
+    return _amap_text(geocode.get("city")) or _amap_text(geocode.get("province"))
 
 
 def _around_radius_m(geocode: dict) -> str:
-    if _amap_value(geocode.get("level")) in DISTRICT_SEARCH_LEVELS:
+    if _amap_text(geocode.get("level")) in DISTRICT_SEARCH_LEVELS:
         return DISTRICT_RADIUS_M
     return LANDMARK_RADIUS_M
 
@@ -176,7 +176,7 @@ def _around_radius_m(geocode: dict) -> str:
 def _pick_poi(pois: list, exclude: str | None) -> dict | None:
     excluded = (exclude or "").strip()
     for poi in pois:
-        name = _amap_value(poi.get("name"))
+        name = _amap_text(poi.get("name"))
         if not name:
             continue
         if excluded and name == excluded:
@@ -189,23 +189,21 @@ def _poi_result(poi: dict, location: str) -> dict:
     raw_business = poi.get("business")
     business = raw_business if isinstance(raw_business, dict) else {}
     result = {
-        "name": _amap_value(poi.get("name")),
+        "name": _amap_text(poi.get("name")),
+        "address": _amap_text(poi.get("address")),
         "location": location,
         "source": "amap",
     }
-    address = _amap_value(poi.get("address"))
-    if address:
-        result["address"] = address
-    tag = _amap_value(business.get("tag"))
-    poi_type = _amap_value(poi.get("type"))
+    tag = _amap_text(business.get("tag"))
+    poi_type = _amap_text(poi.get("type"))
     if tag:
         result["cuisine"] = tag
     elif poi_type:
         result["type"] = poi_type
-    rating = _amap_value(business.get("rating"))
+    rating = _amap_text(business.get("rating"))
     if rating:
         result["rating"] = rating
-    cost = _amap_value(business.get("cost"))
+    cost = _amap_text(business.get("cost"))
     if cost:
         result["cost"] = cost
     return result
@@ -217,7 +215,7 @@ async def _amap_get(session: aiohttp.ClientSession, url: str, params: dict[str, 
             raise RuntimeError(f"Amap HTTP {resp.status}")
         data = await resp.json()
     if str(data.get("status")) != "1":
-        info = _amap_value(data.get("info")) or _amap_value(data.get("infocode")) or "unknown"
+        info = _amap_text(data.get("info")) or _amap_text(data.get("infocode")) or "unknown"
         raise RuntimeError(f"Amap {info}")
     return data
 
@@ -232,7 +230,7 @@ async def _geocode_amap(session: aiohttp.ClientSession, location: str, api_key: 
     if not geocodes:
         return None
     geocode = geocodes[0]
-    if not _amap_value(geocode.get("location")):
+    if not _amap_text(geocode.get("location")):
         return None
     return geocode
 
@@ -261,7 +259,7 @@ async def _search_dining_pois(
         params["city_limit"] = "true"
         url = AMAP_PLACE_TEXT_URL
     else:
-        params["location"] = _amap_value(geocode.get("location"))
+        params["location"] = _amap_text(geocode.get("location"))
         params["radius"] = _around_radius_m(geocode)
         params["sortrule"] = "weight"
         url = AMAP_PLACE_AROUND_URL
