@@ -142,6 +142,7 @@ PHOTON_SEARCH_URL = "https://photon.komoot.io/api/"
 PHOTON_REVERSE_URL = "https://photon.komoot.io/reverse"
 DINING_AMENITIES = ("restaurant", "fast_food", "cafe")
 GENERIC_PLACE_NAMES = {"餐厅", "饭店", "咖啡", "咖啡馆", "咖啡店", "快餐"}
+NON_DINING_NAME_MARKERS = ("办事处", "公司", "政府")
 CUISINE_TAGS = {
     "川菜": ("sichuan", "szechuan"),
     "四川菜": ("sichuan", "szechuan"),
@@ -160,6 +161,8 @@ CUISINE_TAGS = {
     "素食": ("vegetarian", "vegan"),
 }
 CUISINE_NAME_ALIASES = {
+    "川菜": ("川菜", "四川", "Sichuan", "Szechuan"),
+    "四川菜": ("川菜", "四川", "Sichuan", "Szechuan"),
     "火锅": ("火锅", "涮肉", "涮锅"),
     "咖啡": ("咖啡",),
     "咖啡馆": ("咖啡",),
@@ -195,7 +198,9 @@ def _has_chinese_name(tags: dict) -> bool:
 
 def _is_specific_name(tags: dict) -> bool:
     name = _display_name(tags)
-    return bool(name) and name not in GENERIC_PLACE_NAMES
+    if not name or name in GENERIC_PLACE_NAMES:
+        return False
+    return not any(marker in name for marker in NON_DINING_NAME_MARKERS)
 
 
 def _address(tags: dict) -> str | None:
@@ -217,7 +222,8 @@ def _matches_cuisine(tags: dict, cuisine: str) -> bool:
     )
     if needle in names:
         return True
-    if any(alias in names for alias in CUISINE_NAME_ALIASES.get(needle, ())):
+    lowered = names.lower()
+    if any(alias.lower() in lowered for alias in CUISINE_NAME_ALIASES.get(needle, ())):
         return True
     osm_cuisine = (tags.get("cuisine") or "").lower()
     if needle.lower() in osm_cuisine:
@@ -287,7 +293,68 @@ async def _geocode_place(session: aiohttp.ClientSession, location: str) -> dict 
         "lat": coordinates[1],
         "type": props.get("type"),
         "name": props.get("name") or location,
+        "city": props.get("city") or props.get("name") or location,
     }
+
+
+def _in_place_area(feature: dict, place: dict, location: str) -> bool:
+    props = feature.get("properties") or {}
+    haystack = " ".join(
+        value
+        for value in (
+            props.get("city"),
+            props.get("district"),
+            props.get("name"),
+            props.get("state"),
+        )
+        if value
+    )
+    needles = [location, place.get("name") or "", place.get("city") or ""]
+    return any(needle and needle in haystack for needle in needles)
+
+
+async def _search_cuisine_places(
+    session: aiohttp.ClientSession,
+    cuisine: str,
+    location: str,
+    place: dict,
+) -> list:
+    queries = [f"{cuisine} {location}"]
+    mapped = CUISINE_TAGS.get(cuisine.strip())
+    if mapped:
+        queries.append(f"{mapped[0]} {location}")
+    elements = []
+    seen = set()
+    for query in queries:
+        async with session.get(
+            PHOTON_SEARCH_URL,
+            params={
+                "q": query,
+                "limit": 10,
+                "lat": place["lat"],
+                "lon": place["lon"],
+            },
+            headers=OSM_HEADERS,
+            timeout=MAP_TIMEOUT,
+        ) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Photon HTTP {resp.status}")
+            data = await resp.json()
+        for feature in data.get("features") or []:
+            props = feature.get("properties") or {}
+            if props.get("osm_key") != "amenity" or props.get("osm_value") not in DINING_AMENITIES:
+                continue
+            if not _in_place_area(feature, place, location):
+                continue
+            key = (props.get("osm_type"), props.get("osm_id"), props.get("name"))
+            if key in seen:
+                continue
+            seen.add(key)
+            tags = _feature_tags(feature)
+            if mapped and not tags.get("cuisine"):
+                tags["cuisine"] = mapped[0]
+            elements.append({"tags": tags})
+    return elements
 
 
 async def _fetch_nearby_places(
@@ -330,7 +397,7 @@ async def get_restaurant_recommendation(
             place = await _geocode_place(session, location)
             if place is None:
                 await params.result_callback(
-                    {"error": f"找不到地点 {location}，请让用户确认地点名称。"}
+                    {"error": (f"找不到地点 {location}，请让用户确认地点名称，不要猜测店名。")}
                 )
                 return
 
@@ -340,6 +407,10 @@ async def get_restaurant_recommendation(
             elements = await _fetch_nearby_places(session, latitude, longitude, radius_km)
             if not _named_elements(elements):
                 elements = await _fetch_nearby_places(session, latitude, longitude, radius_km * 2)
+            if cuisine and _pick_place(elements, cuisine, exclude) is None:
+                elements = elements + await _search_cuisine_places(
+                    session, cuisine, location, place
+                )
 
         chosen = _pick_place(elements, cuisine, exclude)
         if chosen is None:
@@ -356,7 +427,7 @@ async def get_restaurant_recommendation(
         tags = chosen.get("tags") or {}
         result = {
             "name": _display_name(tags),
-            "location": location,
+            "location": place.get("name") or location,
             "source": "openstreetmap",
         }
         if tags.get("cuisine"):
