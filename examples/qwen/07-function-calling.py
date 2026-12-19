@@ -136,247 +136,137 @@ async def get_current_weather(params: FunctionCallParams, location: str, format:
         )
 
 
-OSM_HEADERS = {"User-Agent": "pipecat-qwen-function-calling-example/1.0"}
-MAP_TIMEOUT = aiohttp.ClientTimeout(total=10)
-PHOTON_SEARCH_URL = "https://photon.komoot.io/api/"
-PHOTON_REVERSE_URL = "https://photon.komoot.io/reverse"
-DINING_AMENITIES = ("restaurant", "fast_food", "cafe")
-GENERIC_PLACE_NAMES = {"餐厅", "饭店", "咖啡", "咖啡馆", "咖啡店", "快餐"}
-NON_DINING_NAME_MARKERS = ("办事处", "公司", "政府")
-CUISINE_TAGS = {
-    "川菜": ("sichuan", "szechuan"),
-    "四川菜": ("sichuan", "szechuan"),
-    "火锅": ("hotpot",),
-    "咖啡": ("coffee_shop", "coffee"),
-    "咖啡馆": ("coffee_shop", "coffee"),
-    "粤菜": ("cantonese",),
-    "日料": ("japanese", "sushi"),
-    "日本菜": ("japanese", "sushi"),
-    "寿司": ("sushi",),
-    "烧烤": ("barbecue", "bbq"),
-    "面": ("noodle",),
-    "面条": ("noodle",),
-    "披萨": ("pizza",),
-    "清真": ("halal",),
-    "素食": ("vegetarian", "vegan"),
-}
-CUISINE_NAME_ALIASES = {
-    "川菜": ("川菜", "四川", "Sichuan", "Szechuan"),
-    "四川菜": ("川菜", "四川", "Sichuan", "Szechuan"),
-    "火锅": ("火锅", "涮肉", "涮锅"),
-    "咖啡": ("咖啡",),
-    "咖啡馆": ("咖啡",),
-}
+AMAP_TIMEOUT = aiohttp.ClientTimeout(total=5)
+AMAP_GEOCODE_URL = "https://restapi.amap.com/v3/geocode/geo"
+AMAP_PLACE_TEXT_URL = "https://restapi.amap.com/v5/place/text"
+AMAP_PLACE_AROUND_URL = "https://restapi.amap.com/v5/place/around"
+AMAP_DINING_TYPES = "050000"
+AMAP_PAGE_SIZE = "10"
+MUNICIPALITY_NAMES = {"北京", "北京市", "上海", "上海市", "天津", "天津市", "重庆", "重庆市"}
+DISTRICT_SEARCH_LEVELS = {"区县", "开发区", "乡镇"}
+DISTRICT_RADIUS_M = "5000"
+LANDMARK_RADIUS_M = "1500"
 
 
-def _has_cjk(text: str) -> bool:
-    return any("\u4e00" <= char <= "\u9fff" for char in text)
+def _amap_value(value: object) -> str:
+    if value is None or isinstance(value, list):
+        return ""
+    return str(value).strip()
 
 
-def _search_radius_km(place: dict) -> float:
-    place_type = place.get("type") or ""
-    if place_type in {"city", "county", "state", "country"}:
-        return 3.0
-    if place_type in {"district", "locality"}:
-        return 2.0
-    return 0.8
-
-
-def _display_name(tags: dict) -> str:
-    for key in ("name:zh", "name:zh-Hans", "name"):
-        value = tags.get(key)
-        if value:
-            return value
-    return ""
-
-
-def _has_chinese_name(tags: dict) -> bool:
-    if tags.get("name:zh") or tags.get("name:zh-Hans"):
+def _is_city_place(geocode: dict) -> bool:
+    level = _amap_value(geocode.get("level"))
+    if level == "市":
         return True
-    return _has_cjk(tags.get("name") or "")
+    if level == "省":
+        return _amap_value(geocode.get("province")) in MUNICIPALITY_NAMES
+    return False
 
 
-def _is_specific_name(tags: dict) -> bool:
-    name = _display_name(tags)
-    if not name or name in GENERIC_PLACE_NAMES:
-        return False
-    return not any(marker in name for marker in NON_DINING_NAME_MARKERS)
+def _city_region(geocode: dict) -> str:
+    return _amap_value(geocode.get("city")) or _amap_value(geocode.get("province"))
 
 
-def _address(tags: dict) -> str | None:
-    street = tags.get("addr:street")
-    number = tags.get("addr:housenumber")
-    if street and number:
-        return f"{street}{number}号"
-    return street or tags.get("addr:full")
+def _around_radius_m(geocode: dict) -> str:
+    if _amap_value(geocode.get("level")) in DISTRICT_SEARCH_LEVELS:
+        return DISTRICT_RADIUS_M
+    return LANDMARK_RADIUS_M
 
 
-def _matches_cuisine(tags: dict, cuisine: str) -> bool:
-    needle = cuisine.strip()
-    if not needle:
-        return True
-    names = " ".join(
-        value
-        for value in (tags.get("name"), tags.get("name:zh"), tags.get("name:zh-Hans"))
-        if value
-    )
-    if needle in names:
-        return True
-    lowered = names.lower()
-    if any(alias.lower() in lowered for alias in CUISINE_NAME_ALIASES.get(needle, ())):
-        return True
-    osm_cuisine = (tags.get("cuisine") or "").lower()
-    if needle.lower() in osm_cuisine:
-        return True
-    if any(tag in osm_cuisine for tag in CUISINE_TAGS.get(needle, ())):
-        return True
-    return needle in ("咖啡", "咖啡馆", "咖啡店") and tags.get("amenity") == "cafe"
+def _pick_poi(pois: list, exclude: str | None) -> dict | None:
+    excluded = (exclude or "").strip()
+    for poi in pois:
+        name = _amap_value(poi.get("name"))
+        if not name:
+            continue
+        if excluded and name == excluded:
+            continue
+        return poi
+    return None
 
 
-def _feature_tags(feature: dict) -> dict:
-    props = feature.get("properties") or {}
-    extra = props.get("extra") or {}
-    tags = {
-        "name": props.get("name"),
-        "amenity": props.get("osm_value") if props.get("osm_key") == "amenity" else None,
-        "cuisine": extra.get("cuisine"),
-        "addr:street": props.get("street"),
-        "addr:housenumber": props.get("housenumber"),
+def _poi_result(poi: dict, location: str) -> dict:
+    raw_business = poi.get("business")
+    business = raw_business if isinstance(raw_business, dict) else {}
+    result = {
+        "name": _amap_value(poi.get("name")),
+        "location": location,
+        "source": "amap",
     }
-    return {key: value for key, value in tags.items() if value}
+    address = _amap_value(poi.get("address"))
+    if address:
+        result["address"] = address
+    tag = _amap_value(business.get("tag"))
+    poi_type = _amap_value(poi.get("type"))
+    if tag:
+        result["cuisine"] = tag
+    elif poi_type:
+        result["type"] = poi_type
+    rating = _amap_value(business.get("rating"))
+    if rating:
+        result["rating"] = rating
+    cost = _amap_value(business.get("cost"))
+    if cost:
+        result["cost"] = cost
+    return result
 
 
-def _named_elements(elements: list) -> list:
-    return [element for element in elements if _is_specific_name(element.get("tags") or {})]
-
-
-def _pick_place(elements: list, cuisine: str | None, exclude: str | None) -> dict | None:
-    candidates = _named_elements(elements)
-    if cuisine:
-        candidates = [
-            element
-            for element in candidates
-            if _matches_cuisine(element.get("tags") or {}, cuisine)
-        ]
-    if exclude:
-        candidates = [
-            element
-            for element in candidates
-            if _display_name(element.get("tags") or {}) != exclude
-            and (element.get("tags") or {}).get("name") != exclude
-        ]
-    chinese = [element for element in candidates if _has_chinese_name(element.get("tags") or {})]
-    chosen = chinese or candidates
-    return chosen[0] if chosen else None
-
-
-async def _geocode_place(session: aiohttp.ClientSession, location: str) -> dict | None:
-    async with session.get(
-        PHOTON_SEARCH_URL,
-        params={"q": location, "limit": 1},
-        headers=OSM_HEADERS,
-        timeout=MAP_TIMEOUT,
-    ) as resp:
+async def _amap_get(session: aiohttp.ClientSession, url: str, params: dict[str, str]) -> dict:
+    async with session.get(url, params=params, timeout=AMAP_TIMEOUT) as resp:
         if resp.status != 200:
-            raise RuntimeError(f"Photon HTTP {resp.status}")
+            raise RuntimeError(f"Amap HTTP {resp.status}")
         data = await resp.json()
-    features = data.get("features") or []
-    if not features:
-        return None
-    feature = features[0]
-    coordinates = (feature.get("geometry") or {}).get("coordinates") or []
-    if len(coordinates) < 2:
-        return None
-    props = feature.get("properties") or {}
-    return {
-        "lon": coordinates[0],
-        "lat": coordinates[1],
-        "type": props.get("type"),
-        "name": props.get("name") or location,
-        "city": props.get("city") or props.get("name") or location,
-    }
+    if str(data.get("status")) != "1":
+        info = _amap_value(data.get("info")) or _amap_value(data.get("infocode")) or "unknown"
+        raise RuntimeError(f"Amap {info}")
+    return data
 
 
-def _in_place_area(feature: dict, place: dict, location: str) -> bool:
-    props = feature.get("properties") or {}
-    haystack = " ".join(
-        value
-        for value in (
-            props.get("city"),
-            props.get("district"),
-            props.get("name"),
-            props.get("state"),
-        )
-        if value
+async def _geocode_amap(session: aiohttp.ClientSession, location: str, api_key: str) -> dict | None:
+    data = await _amap_get(
+        session,
+        AMAP_GEOCODE_URL,
+        {"address": location, "key": api_key, "output": "JSON"},
     )
-    needles = [location, place.get("name") or "", place.get("city") or ""]
-    return any(needle and needle in haystack for needle in needles)
+    geocodes = data.get("geocodes") or []
+    if not geocodes:
+        return None
+    geocode = geocodes[0]
+    if not _amap_value(geocode.get("location")):
+        return None
+    return geocode
 
 
-async def _search_cuisine_places(
+async def _search_dining_pois(
     session: aiohttp.ClientSession,
-    cuisine: str,
-    location: str,
-    place: dict,
+    geocode: dict,
+    cuisine: str | None,
+    api_key: str,
 ) -> list:
-    queries = [f"{cuisine} {location}"]
-    mapped = CUISINE_TAGS.get(cuisine.strip())
-    if mapped:
-        queries.append(f"{mapped[0]} {location}")
-    elements = []
-    seen = set()
-    for query in queries:
-        async with session.get(
-            PHOTON_SEARCH_URL,
-            params={
-                "q": query,
-                "limit": 10,
-                "lat": place["lat"],
-                "lon": place["lon"],
-            },
-            headers=OSM_HEADERS,
-            timeout=MAP_TIMEOUT,
-        ) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"Photon HTTP {resp.status}")
-            data = await resp.json()
-        for feature in data.get("features") or []:
-            props = feature.get("properties") or {}
-            if props.get("osm_key") != "amenity" or props.get("osm_value") not in DINING_AMENITIES:
-                continue
-            if not _in_place_area(feature, place, location):
-                continue
-            key = (props.get("osm_type"), props.get("osm_id"), props.get("name"))
-            if key in seen:
-                continue
-            seen.add(key)
-            tags = _feature_tags(feature)
-            if mapped and not tags.get("cuisine"):
-                tags["cuisine"] = mapped[0]
-            elements.append({"tags": tags})
-    return elements
-
-
-async def _fetch_nearby_places(
-    session: aiohttp.ClientSession, latitude: float, longitude: float, radius_km: float
-) -> list:
-    params = [
-        ("lat", str(latitude)),
-        ("lon", str(longitude)),
-        ("limit", "50"),
-        ("radius", str(radius_km)),
-        *(("osm_tag", f"amenity:{amenity}") for amenity in DINING_AMENITIES),
-    ]
-    async with session.get(
-        PHOTON_REVERSE_URL,
-        params=params,
-        headers=OSM_HEADERS,
-        timeout=MAP_TIMEOUT,
-    ) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"Photon HTTP {resp.status}")
-        data = await resp.json()
-    return [{"tags": _feature_tags(feature)} for feature in data.get("features") or []]
+    params = {
+        "key": api_key,
+        "types": AMAP_DINING_TYPES,
+        "page_size": AMAP_PAGE_SIZE,
+        "show_fields": "business",
+        "output": "JSON",
+    }
+    keyword = (cuisine or "").strip()
+    if keyword:
+        params["keywords"] = keyword
+    if _is_city_place(geocode):
+        region = _city_region(geocode)
+        if not region:
+            raise RuntimeError("Amap geocode missing city")
+        params["region"] = region
+        params["city_limit"] = "true"
+        url = AMAP_PLACE_TEXT_URL
+    else:
+        params["location"] = _amap_value(geocode.get("location"))
+        params["radius"] = _around_radius_m(geocode)
+        params["sortrule"] = "weight"
+        url = AMAP_PLACE_AROUND_URL
+    data = await _amap_get(session, url, params)
+    return data.get("pois") or []
 
 
 async def get_restaurant_recommendation(
@@ -393,26 +283,17 @@ async def get_restaurant_recommendation(
         exclude: 可选。上一轮已经推荐过、这次需要避开的店名。
     """
     try:
+        api_key = os.environ["AMAP_API_KEY"]
         async with aiohttp.ClientSession() as session:
-            place = await _geocode_place(session, location)
-            if place is None:
+            geocode = await _geocode_amap(session, location, api_key)
+            if geocode is None:
                 await params.result_callback(
                     {"error": (f"找不到地点 {location}，请让用户确认地点名称，不要猜测店名。")}
                 )
                 return
+            pois = await _search_dining_pois(session, geocode, cuisine, api_key)
 
-            latitude = float(place["lat"])
-            longitude = float(place["lon"])
-            radius_km = _search_radius_km(place)
-            elements = await _fetch_nearby_places(session, latitude, longitude, radius_km)
-            if not _named_elements(elements):
-                elements = await _fetch_nearby_places(session, latitude, longitude, radius_km * 2)
-            if cuisine and _pick_place(elements, cuisine, exclude) is None:
-                elements = elements + await _search_cuisine_places(
-                    session, cuisine, location, place
-                )
-
-        chosen = _pick_place(elements, cuisine, exclude)
+        chosen = _pick_poi(pois, exclude)
         if chosen is None:
             detail = f"{location}附近"
             if cuisine:
@@ -424,18 +305,7 @@ async def get_restaurant_recommendation(
             )
             return
 
-        tags = chosen.get("tags") or {}
-        result = {
-            "name": _display_name(tags),
-            "location": place.get("name") or location,
-            "source": "openstreetmap",
-        }
-        if tags.get("cuisine"):
-            result["cuisine"] = tags["cuisine"]
-        address = _address(tags)
-        if address:
-            result["address"] = address
-        await params.result_callback(result)
+        await params.result_callback(_poi_result(chosen, location))
     except Exception as e:
         detail = str(e) or type(e).__name__
         await params.result_callback(
@@ -471,6 +341,8 @@ transport_params = {
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
+    if not os.environ.get("AMAP_API_KEY"):
+        raise KeyError("AMAP_API_KEY")
 
     stt = QwenSTTService(
         api_key=os.environ["QWEN_API_KEY"],
