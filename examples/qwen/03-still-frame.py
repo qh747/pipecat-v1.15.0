@@ -15,7 +15,7 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.siliconflow.image import SiliconFlowImageGenService
+from pipecat.services.qwen.image import QwenImageGenService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 from pipecat.transports.livekit.transport import LiveKitParams
@@ -24,9 +24,9 @@ from pipecat.workers.runner import WorkerRunner
 load_dotenv(override=True)
 
 PROMPTS = [
-    "a cat in the style of picasso",
-    "a dog in the style of picasso",
-    "a fish in the style of picasso",
+    "一只猫，毕加索风格",
+    "一只狗，毕加索风格",
+    "一条鱼，毕加索风格",
 ]
 
 # We use lambdas to defer transport parameter creation until the transport
@@ -54,11 +54,12 @@ transport_params = {
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    imagegen = SiliconFlowImageGenService(
-        api_key=os.environ["SILICONFLOW_API_KEY"],
-        base_url=os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1"),
-        settings=SiliconFlowImageGenService.Settings(
-            model=os.environ.get("SILICONFLOW_MODEL", "Kwai-Kolors/Kolors"),
+    imagegen = QwenImageGenService(
+        api_key=os.environ["QWEN_API_KEY"],
+        workspace_id=os.environ["QWEN_WORKSPACE_ID"],
+        settings=QwenImageGenService.Settings(
+            model="qwen-image-2.1-turbo",
+            size="1024*1024",
         ),
     )
 

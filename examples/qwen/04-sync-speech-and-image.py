@@ -144,7 +144,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         workspace_id=os.environ["QWEN_WORKSPACE_ID"],
         settings=QwenImageGenService.Settings(
             model="qwen-image-2.1-turbo",
-            size="1024*1024",
+            size="2048*2048",
         ),
     )
 

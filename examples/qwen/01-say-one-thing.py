@@ -16,7 +16,7 @@ from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
-from pipecat.services.cartesia.tts import CartesiaTTSService
+from pipecat.services.qwen.tts import QwenTTSService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 from pipecat.transports.livekit.transport import LiveKitParams
@@ -47,10 +47,14 @@ transport_params = {
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    tts = CartesiaTTSService(
-        api_key=os.environ["CARTESIA_API_KEY"],
-        settings=CartesiaTTSService.Settings(
-            voice="86e30c1d-714b-4074-a1f2-1cb6b552fb49",
+    tts = QwenTTSService(
+        api_key=os.environ["QWEN_API_KEY"],
+        workspace_id=os.environ["QWEN_WORKSPACE_ID"],
+        region="cn-beijing",
+        settings=QwenTTSService.Settings(
+            voice="longanhuan_v3.1",
+            language="zh",
+            rate=1.0,
         ),
     )
 
@@ -67,7 +71,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     # Register an event handler so we can play the audio when the client joins
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
-        await worker.queue_frames([TTSSpeakFrame("Hello there!"), EndFrame()])
+        await worker.queue_frames([TTSSpeakFrame("你好，我在！"), EndFrame()])
 
     await runner.run()
 

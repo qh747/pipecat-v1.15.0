@@ -16,8 +16,8 @@ from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.cartesia.tts import CartesiaTTSService
-from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.qwen.llm import QwenLLMService
+from pipecat.services.qwen.tts import QwenTTSService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 from pipecat.transports.livekit.transport import LiveKitParams
@@ -44,22 +44,28 @@ transport_params = {
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    tts = CartesiaTTSService(
-        api_key=os.environ["CARTESIA_API_KEY"],
-        settings=CartesiaTTSService.Settings(
-            voice="86e30c1d-714b-4074-a1f2-1cb6b552fb49",
+    tts = QwenTTSService(
+        api_key=os.environ["QWEN_API_KEY"],
+        workspace_id=os.environ["QWEN_WORKSPACE_ID"],
+        region="cn-beijing",
+        settings=QwenTTSService.Settings(
+            voice="longanhuan_v3.1",
+            language="zh",
+            rate=1.0,
         ),
     )
 
-    llm = OpenAILLMService(
-        model=os.environ["OPENAI_MODEL_NAME"],
-        api_key=os.environ["OPENAI_API_KEY"],
-        settings=OpenAILLMService.Settings(
+    llm = QwenLLMService(
+        api_key=os.environ["QWEN_API_KEY"],
+        workspace_id=os.environ["QWEN_WORKSPACE_ID"],
+        region="cn-beijing",
+        settings=QwenLLMService.Settings(
+            model="qwen4-max",
             system_instruction="""
-            You are a helpful assistant in a voice conversation.
-            Your responses will be spoken aloud, so avoid emojis, bullet points,
-            or other formatting that can't be spoken.
-            Respond to what the user said in a creative, helpful, and brief way.""",
+            你是语音对话里的助手。
+            你的回答会被朗读出来，所以不要使用表情符号、项目符号，
+            也不要使用其他无法被说出来的格式。
+            针对用户说的话，用有创意、有帮助且简短的方式回答。""",
         ),
     )
 
@@ -77,7 +83,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
         context = LLMContext()
-        context.add_message({"role": "developer", "content": "Say hello to the world."})
+        context.add_message(
+            {"role": "developer", "content": "用中文向用户打个招呼，简短介绍一下你自己。"}
+        )
         await worker.queue_frames([LLMContextFrame(context), EndFrame()])
 
     await runner.run()
