@@ -1025,7 +1025,7 @@ class QwenTTSService(WebsocketTTSService):
         tokens = []
         for word in words:
             text = str(word.get("text", "")).strip()
-            content = "".join(ch for ch in text if ch.isalnum() or _single_unspaced_character(ch))
+            content = _timestamp_content(text)
             if content:
                 tokens.append(content)
         return bool(tokens) and all(_single_unspaced_character(token) for token in tokens)
