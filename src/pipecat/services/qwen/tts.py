@@ -14,6 +14,7 @@ import asyncio
 import base64
 import json
 import re
+import unicodedata
 import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
@@ -122,6 +123,143 @@ def _single_unspaced_character(text: str) -> bool:
     return len(text) == 1 and _UNSPACED_CHAR.fullmatch(text) is not None
 
 
+def _is_timestamp_separator(ch: str) -> bool:
+    """Whether ``ch`` is spacing or punctuation in a word-timestamp token."""
+    return ch.isspace() or unicodedata.category(ch).startswith("P")
+
+
+def _copy_timestamp_word(word: dict[str, Any], text: str) -> dict[str, Any]:
+    """Copy a provider word object with replacement text."""
+    copied = dict(word)
+    copied["text"] = text
+    return copied
+
+
+def _timestamp_content(text: str) -> str:
+    """Letters, digits, and unspaced characters from a timestamp token."""
+    return "".join(ch for ch in text if ch.isalnum() or _single_unspaced_character(ch))
+
+
+def normalize_timestamp_words(
+    words: list[dict[str, Any]], original: str = ""
+) -> list[dict[str, Any]]:
+    """Split glued punctuation off character timestamps.
+
+    Bailian may attach a mark to a neighbouring character, as in ``、的``,
+    ``，那``, or ``成。``. Character matching needs that character on its own.
+    When the spoken sentence is known, marks come from that sentence so a
+    provider-only symbol cannot enter the spoken text and a real comma stays
+    on the preceding character. Whole words such as ``你好`` and ``Hello``
+    stay intact. Punctuation-only tokens stay for
+    :func:`~pipecat.utils.text.word_timestamp_utils.merge_punct_tokens`.
+
+    Args:
+        words: Provider word objects for one sentence, in order.
+        original: Sentence sent for synthesis. Empty falls back to stripping
+            glued marks from each token.
+
+    Returns:
+        Word objects whose ``text`` is ready for timestamp matching.
+    """
+    if original:
+        return _align_timestamp_words(words, original)
+    return _strip_glued_timestamp_marks(words)
+
+
+def _align_timestamp_words(words: list[dict[str, Any]], original: str) -> list[dict[str, Any]]:
+    """Rebuild token text from ``original``, keeping provider timings."""
+    normalized: list[dict[str, Any]] = []
+    pos = 0
+    for word in words:
+        text = str(word.get("text", "")).strip()
+        if not text:
+            continue
+        content = _timestamp_content(text)
+        if not content:
+            normalized.append(_copy_timestamp_word(word, text))
+            while pos < len(original) and _is_timestamp_separator(original[pos]):
+                pos += 1
+            continue
+
+        idx = original.find(content, pos)
+        if idx < 0:
+            normalized.extend(_strip_glued_timestamp_marks([word]))
+            continue
+
+        prefix = original[pos:idx]
+        if prefix and normalized:
+            previous = normalized[-1]
+            normalized[-1] = _copy_timestamp_word(previous, str(previous.get("text", "")) + prefix)
+            normalized.append(_copy_timestamp_word(word, content))
+        elif prefix:
+            normalized.append(_copy_timestamp_word(word, prefix + content))
+        else:
+            normalized.append(_copy_timestamp_word(word, content))
+        pos = idx + len(content)
+    suffix = original[pos:]
+    if normalized and suffix and all(_is_timestamp_separator(ch) for ch in suffix):
+        last = normalized[-1]
+        normalized[-1] = _copy_timestamp_word(last, str(last.get("text", "")) + suffix)
+    return normalized
+
+
+def _strip_glued_timestamp_marks(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop leading marks and keep trailing marks when the sentence is unknown."""
+    normalized: list[dict[str, Any]] = []
+    for word in words:
+        text = str(word.get("text", "")).strip()
+        if not text:
+            continue
+        if all(_is_timestamp_separator(ch) for ch in text):
+            normalized.append(_copy_timestamp_word(word, text))
+            continue
+
+        unspaced = [ch for ch in text if _single_unspaced_character(ch)]
+        other_alnum = any(ch.isalnum() and not _single_unspaced_character(ch) for ch in text)
+        if other_alnum or not unspaced:
+            normalized.append(_copy_timestamp_word(word, text))
+            continue
+
+        leading_end = 0
+        while leading_end < len(text) and _is_timestamp_separator(text[leading_end]):
+            leading_end += 1
+        rest = text[leading_end:]
+        trailing_start = len(rest)
+        while trailing_start > 0 and _is_timestamp_separator(rest[trailing_start - 1]):
+            trailing_start -= 1
+        trailing = rest[trailing_start:]
+        body = rest[:trailing_start]
+        if not body:
+            continue
+
+        pieces: list[str] = []
+        buf = ""
+        seps = ""
+        for ch in body:
+            if _is_timestamp_separator(ch):
+                seps += ch
+                continue
+            if seps and buf:
+                pieces.append(buf + seps)
+                buf = ch
+                seps = ""
+            else:
+                buf += ch
+                seps = ""
+        if buf:
+            pieces.append(buf)
+
+        if len(pieces) == 1 and len([ch for ch in pieces[0] if _single_unspaced_character(ch)]) > 1:
+            normalized.append(_copy_timestamp_word(word, body + trailing))
+            continue
+
+        if pieces:
+            pieces[-1] = pieces[-1] + trailing
+        for piece in pieces:
+            normalized.append(_copy_timestamp_word(word, piece))
+    return normalized
+
+
 def _language_hint_value(language: Language | str | None | NotGiven) -> str | None:
     """The ``language_hints`` entry for a stored language, if one is sent.
 
@@ -158,6 +296,8 @@ class _Session:
         seen_words: How many words of each sentence index have been returned.
         sentence_base_ms: Received-audio offset frozen for each sentence index
             the first time that sentence's words arrive.
+        sentence_texts: Sentences sent for synthesis, in order. Word timestamps
+            use the matching sentence to restore punctuation.
     """
 
     context_id: str
@@ -170,6 +310,7 @@ class _Session:
     sentence_offset_ms: float = 0
     seen_words: dict[int, int] = field(default_factory=dict)
     sentence_base_ms: dict[int, float] = field(default_factory=dict)
+    sentence_texts: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -562,7 +703,10 @@ class QwenTTSService(WebsocketTTSService):
             base = session.sentence_offset_ms
             session.sentence_base_ms[index] = base
         seen = session.seen_words.get(index, 0)
-        times = offset_word_times(words, received_ms=base, seen=seen)
+        original = session.sentence_texts[index] if index < len(session.sentence_texts) else ""
+        normalized = normalize_timestamp_words(words, original)
+        seen_normalized = len(normalize_timestamp_words(words[:seen], original))
+        times = offset_word_times(normalized, received_ms=base, seen=seen_normalized)
         session.seen_words[index] = len(words)
         session.sentence_offset_ms = session.received_audio_ms
         if not times:
@@ -570,7 +714,7 @@ class QwenTTSService(WebsocketTTSService):
         return _Deferred(
             context_id=session.context_id,
             words=times,
-            by_character=self._timestamps_by_character(words),
+            by_character=self._timestamps_by_character(normalized),
         )
 
     def _on_task_failed(self, data: dict[str, Any]) -> _Deferred:
@@ -780,6 +924,8 @@ class QwenTTSService(WebsocketTTSService):
 
     def _queue_continue(self, text: str):
         """Queue one sentence and count it toward usage once it is sent."""
+        if self._session is not None:
+            self._session.sentence_texts.append(text)
         self._outbound.append(
             _Outbound(self._event("continue-task", {"input": {"text": text}}), usage_text=text)
         )
@@ -871,14 +1017,17 @@ class QwenTTSService(WebsocketTTSService):
 
         True when every meaningful token is one character of a script written
         without spaces. Those timestamps use the per-character path. A token
-        that is punctuation only is ignored. Whole words stay on the spaced
-        path, including when Chinese arrives as words rather than characters.
+        that is punctuation only is ignored. Trailing or leading marks on a
+        single character still count as that character. Whole words stay on
+        the spaced path, including when Chinese arrives as words rather than
+        characters.
         """
         tokens = []
         for word in words:
             text = str(word.get("text", "")).strip()
-            if text and any(ch.isalnum() or _single_unspaced_character(ch) for ch in text):
-                tokens.append(text)
+            content = "".join(ch for ch in text if ch.isalnum() or _single_unspaced_character(ch))
+            if content:
+                tokens.append(content)
         return bool(tokens) and all(_single_unspaced_character(token) for token in tokens)
 
     def _build_ws_url(self) -> str:

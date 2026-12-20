@@ -5,6 +5,7 @@
 #
 
 import os
+import re
 
 import aiohttp
 from dotenv import load_dotenv
@@ -146,6 +147,8 @@ MUNICIPALITY_NAMES = {"北京", "北京市", "上海", "上海市", "天津", "�
 DISTRICT_SEARCH_LEVELS = {"区县", "开发区", "乡镇"}
 DISTRICT_RADIUS_M = "5000"
 LANDMARK_RADIUS_M = "1500"
+MAX_RESTAURANT_COUNT = 5
+_EXCLUDE_SPLIT = re.compile(r"[,，、]")
 
 
 def _amap_text(value: object) -> str:
@@ -173,16 +176,36 @@ def _around_radius_m(geocode: dict) -> str:
     return LANDMARK_RADIUS_M
 
 
-def _pick_poi(pois: list, exclude: str | None) -> dict | None:
-    excluded = (exclude or "").strip()
+def _exclude_names(exclude: str | list[str] | None) -> set[str]:
+    names: set[str] = set()
+    if exclude is None:
+        return names
+    items = exclude if isinstance(exclude, list) else _EXCLUDE_SPLIT.split(str(exclude))
+    for item in items:
+        name = str(item).strip()
+        if name:
+            names.add(name)
+    return names
+
+
+def _restaurant_count(count: int | None) -> int:
+    try:
+        value = int(count) if count is not None else 1
+    except (TypeError, ValueError):
+        value = 1
+    return max(1, min(MAX_RESTAURANT_COUNT, value))
+
+
+def _pick_pois(pois: list, excluded: set[str], count: int) -> list[dict]:
+    chosen: list[dict] = []
     for poi in pois:
         name = _amap_text(poi.get("name"))
-        if not name:
+        if not name or name in excluded:
             continue
-        if excluded and name == excluded:
-            continue
-        return poi
-    return None
+        chosen.append(poi)
+        if len(chosen) >= count:
+            break
+    return chosen
 
 
 def _poi_result(poi: dict, location: str) -> dict:
@@ -267,48 +290,57 @@ async def _search_dining_pois(
     return data.get("pois") or []
 
 
-async def get_restaurant_recommendation(
-    params: FunctionCallParams,
-    location: str,
-    cuisine: str | None = None,
-    exclude: str | None = None,
-):
-    """按地点推荐一家餐厅、快餐店或咖啡店。
+def _restaurant_tool(recommended_names: set[str]):
+    async def get_restaurant_recommendation(
+        params: FunctionCallParams,
+        location: str,
+        cuisine: str | None = None,
+        exclude: str | list[str] | None = None,
+        count: int = 1,
+    ):
+        """按地点推荐餐厅、快餐店或咖啡店。可以一次返回多家。
 
-    Args:
-        location: 地点，可以是城市、区、商圈或地标，例如“北京”或“王府井”。
-        cuisine: 可选的菜系或口味，例如“川菜”“烤鸭”“咖啡”。
-        exclude: 可选。上一轮已经推荐过、这次需要避开的店名。
-    """
-    try:
-        api_key = os.environ["AMAP_API_KEY"]
-        async with aiohttp.ClientSession() as session:
-            geocode = await _geocode_amap(session, location, api_key)
-            if geocode is None:
+        Args:
+            location: 地点，可以是城市、区、商圈或地标，例如“北京”或“王府井”。
+            cuisine: 可选的菜系或口味，例如“川菜”“烤鸭”“西安小吃”“咖啡”。
+            exclude: 可选。已经推荐过、这次需要避开的店名。可以是一个店名、用逗号或顿号分开的多个店名，或店名列表。
+            count: 这次要返回的店数，默认 1，最多 5。用户要多家时一次查完。
+        """
+        try:
+            api_key = os.environ["AMAP_API_KEY"]
+            async with aiohttp.ClientSession() as session:
+                geocode = await _geocode_amap(session, location, api_key)
+                if geocode is None:
+                    await params.result_callback(
+                        {"error": (f"找不到地点 {location}，请让用户确认地点名称，不要猜测店名。")}
+                    )
+                    return
+                pois = await _search_dining_pois(session, geocode, cuisine, api_key)
+
+            excluded = _exclude_names(exclude) | recommended_names
+            chosen = _pick_pois(pois, excluded, _restaurant_count(count))
+            if not chosen:
+                detail = f"{location}附近"
+                if cuisine:
+                    detail += f"没有找到符合“{cuisine}”的就餐地点"
+                else:
+                    detail += "没有找到带店名的餐厅、快餐店或咖啡店"
                 await params.result_callback(
-                    {"error": (f"找不到地点 {location}，请让用户确认地点名称，不要猜测店名。")}
+                    {"error": f"{detail}。请让用户换个地点或条件，不要猜测店名。"}
                 )
                 return
-            pois = await _search_dining_pois(session, geocode, cuisine, api_key)
 
-        chosen = _pick_poi(pois, exclude)
-        if chosen is None:
-            detail = f"{location}附近"
-            if cuisine:
-                detail += f"没有找到符合“{cuisine}”的就餐地点"
-            else:
-                detail += "没有找到带店名的餐厅、快餐店或咖啡店"
+            restaurants = [_poi_result(poi, location) for poi in chosen]
+            for restaurant in restaurants:
+                recommended_names.add(restaurant["name"])
+            await params.result_callback({"restaurants": restaurants})
+        except Exception as e:
+            detail = str(e) or type(e).__name__
             await params.result_callback(
-                {"error": f"{detail}。请让用户换个地点或条件，不要猜测店名。"}
+                {"error": f"餐厅检索暂时不可用：{detail}。请如实告诉用户稍后再试，不要猜测店名。"}
             )
-            return
 
-        await params.result_callback(_poi_result(chosen, location))
-    except Exception as e:
-        detail = str(e) or type(e).__name__
-        await params.result_callback(
-            {"error": f"餐厅检索暂时不可用：{detail}。请如实告诉用户稍后再试，不要猜测店名。"}
-        )
+    return get_restaurant_recommendation
 
 
 # We use lambdas to defer transport parameter creation until the transport
@@ -349,6 +381,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         settings=QwenSTTService.Settings(
             model="qwen-audio-3.1-asr-flash-streaming",
             language=Language.ZH,
+            max_sentence_silence=300,
         ),
     )
 
@@ -368,26 +401,41 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         workspace_id=os.environ["QWEN_WORKSPACE_ID"],
         region="cn-beijing",
         settings=QwenLLMService.Settings(
-            model="qwen4-max",
+            model="qwen-plus",
             system_instruction=(
                 "你是一个语音对话中的有用助手。"
                 "你的回答将被大声说出，因此避免使用表情符号、项目符号或其他无法朗读的格式。"
                 "以富有创意、实事求是、有帮助且简短的方式回应用户所说的话。"
                 "用户询问天气时必须调用 get_current_weather，询问吃饭、餐厅、快餐或咖啡时必须调用 get_restaurant_recommendation。"
                 "只根据工具返回的结果回答。工具返回 error 时，如实告诉用户暂时查不到或需要确认地点，不要猜测天气或店名。"
+                "用户要多家餐厅时，用一次 get_restaurant_recommendation 查完，并设置 count。"
+                "用户问西安小吃时，把 cuisine 设为西安小吃。"
             ),
         ),
     )
 
-    @llm.event_handler("on_function_calls_started")
-    async def on_function_calls_started(service, function_calls):
-        await tts.queue_frame(TTSSpeakFrame("让我查一下。"))
+    recommended_names: set[str] = set()
+    get_restaurant_recommendation = _restaurant_tool(recommended_names)
+    filler_spoken = False
 
     context = LLMContext(tools=[get_current_weather, get_restaurant_recommendation])
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
     )
+
+    @user_aggregator.event_handler("on_user_turn_started")
+    async def on_user_turn_started(aggregator, strategy):
+        nonlocal filler_spoken
+        filler_spoken = False
+
+    @llm.event_handler("on_function_calls_started")
+    async def on_function_calls_started(service, function_calls):
+        nonlocal filler_spoken
+        if filler_spoken:
+            return
+        filler_spoken = True
+        await tts.queue_frame(TTSSpeakFrame("让我查一下。"))
 
     pipeline = Pipeline(
         [

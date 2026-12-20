@@ -683,6 +683,63 @@ async def test_chinese_character_timestamps_keep_characters_together():
 
 
 @pytest.mark.asyncio
+async def test_glued_punctuation_character_timestamps_keep_chinese_together():
+    """Provider tokens that glue punctuation to a character still spell the original sentence."""
+    words = [
+        _word("好", 0, 80),
+        _word("、的", 80, 160),
+        _word("，那", 160, 240),
+        _word("我", 240, 320),
+        _word("就", 320, 400),
+        _word("先", 400, 480),
+        _word("退", 480, 560),
+        _word("下", 560, 640),
+        _word("了", 640, 720),
+        _word("。", 720, 800),
+    ]
+    provider = _FakeBailian(replies=[[b"\x00\x00" * 8, _sentence_end("", words, index=0)]])
+
+    _, down, _, _ = await _run(
+        provider,
+        [
+            TTSSpeakFrame("好的，那我就先退下了。", append_to_context=False),
+            SleepFrame(sleep=0.4),
+        ],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    assert all(frame.includes_inter_frame_spaces for frame in frames)
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == "好的，那我就先退下了。"
+
+
+@pytest.mark.asyncio
+async def test_documented_punctuation_character_timestamps_keep_chinese_together():
+    """Document-style tokens with a separate comma and a trailing stop stay unspaced."""
+    words = [
+        _word("你", 0, 80),
+        _word("好", 80, 160),
+        _word("，", 160, 200),
+        _word("成。", 200, 320),
+    ]
+    provider = _FakeBailian(replies=[[b"\x00\x00" * 8, _sentence_end("", words, index=0)]])
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame("你好，成。", append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    assert all(frame.includes_inter_frame_spaces for frame in frames)
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == "你好，成。"
+
+
+@pytest.mark.asyncio
 async def test_english_word_timestamps_keep_spaces_between_words():
     """Spaced English words must not take the per-character timestamp path."""
     provider = _FakeBailian(
