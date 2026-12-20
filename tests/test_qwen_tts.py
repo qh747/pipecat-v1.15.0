@@ -788,6 +788,38 @@ async def test_original_enumeration_comma_is_kept_in_spoken_text():
 
 
 @pytest.mark.asyncio
+async def test_later_indexed_word_batch_keeps_skipped_original_characters():
+    """A later indexed word list still keeps original characters skipped between spans."""
+    original = "你好。"
+    first = [_word("你", 0, 80, begin_index=0, end_index=1)]
+    second = [
+        _word("你", 0, 80, begin_index=0, end_index=1),
+        _word("。", 160, 200, begin_index=2, end_index=3),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", first, index=0, original_text=original),
+                _sentence_end("", second, index=0, original_text=original),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame(original, append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == original
+    assert [frame.text for frame in frames] == ["你", "好。"]
+
+
+@pytest.mark.asyncio
 async def test_later_indexed_word_batch_does_not_repeat_original_text():
     """A later indexed word list for the same sentence does not repeat unspoken original text."""
     original = "好的，那我就先退下了。"

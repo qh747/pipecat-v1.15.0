@@ -188,8 +188,8 @@ def _timestamp_indices_usable(words: list[dict[str, Any]], original: str) -> boo
 
 
 def _restore_timestamp_words_from_original(
-    words: list[dict[str, Any]], original: str
-) -> list[dict[str, Any]]:
+    words: list[dict[str, Any]], original: str, start: int = 0
+) -> tuple[list[dict[str, Any]], int]:
     """Replace provider token text with the matching span of ``original``.
 
     Characters between one span and the next stay on the previous token when
@@ -199,9 +199,14 @@ def _restore_timestamp_words_from_original(
     Args:
         words: Provider word objects whose indices already name spans of ``original``.
         original: Sentence text the indices refer to.
+        start: Offset in ``original`` where this word list begins.
+
+    Returns:
+        Restored word objects, and the offset in ``original`` after the last
+        restored span and its trailing separators.
     """
     restored: list[dict[str, Any]] = []
-    last_end = 0
+    last_end = start
     for word in words:
         begin = int(word["begin_index"])
         end = int(word["end_index"])
@@ -216,6 +221,7 @@ def _restore_timestamp_words_from_original(
         else:
             restored.append(_copy_timestamp_word(word, text))
         last_end = end
+    cursor = last_end
     if restored and last_end < len(original):
         pos = last_end
         while pos < len(original) and _is_timestamp_separator(original[pos]):
@@ -224,7 +230,8 @@ def _restore_timestamp_words_from_original(
         if suffix:
             last = restored[-1]
             restored[-1] = _copy_timestamp_word(last, str(last.get("text", "")) + suffix)
-    return restored
+        cursor = pos
+    return restored, cursor
 
 
 def _align_timestamp_words(
@@ -775,8 +782,10 @@ class QwenTTSService(WebsocketTTSService):
         if not original and index < len(session.sentence_texts):
             original = session.sentence_texts[index]
         if original and _timestamp_indices_usable(words, original):
-            normalized = _restore_timestamp_words_from_original(words, original)
-            seen_normalized = seen
+            prefix, cursor = _restore_timestamp_words_from_original(words[:seen], original)
+            incoming, _ = _restore_timestamp_words_from_original(words[seen:], original, cursor)
+            normalized = prefix + incoming
+            seen_normalized = len(prefix)
         elif original:
             prefix, cursor = _align_timestamp_words(words[:seen], original)
             incoming, _ = _align_timestamp_words(words[seen:], original, cursor)
