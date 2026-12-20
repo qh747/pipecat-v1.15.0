@@ -1105,11 +1105,9 @@ class QwenTTSService(WebsocketTTSService):
         """Whether these tokens are timed one character at a time.
 
         True when every meaningful token is one character of a script written
-        without spaces. Those timestamps use the per-character path. A token
-        that is punctuation only is ignored. Trailing or leading marks on a
-        single character still count as that character. Whole words stay on
-        the spaced path, including when Chinese arrives as words rather than
-        characters.
+        without spaces. A token that is punctuation only is ignored. Trailing
+        or leading marks on a single character still count as that character.
+        A token that holds more than one character makes this false.
         """
         tokens = []
         for word in words:

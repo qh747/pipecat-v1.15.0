@@ -1054,8 +1054,8 @@ async def test_two_character_chinese_token_keeps_history_unspaced():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("language", ["zh", "ja", "th"])
-async def test_whole_words_are_not_character_timestamped(language: str):
-    """Chinese whole-word timestamps keep the assembled sentence unspaced."""
+async def test_whole_words_keep_unspaced_history(language: str):
+    """Whole-word timestamps keep an unspaced sentence unspaced."""
     provider = _FakeBailian(
         replies=[
             [
@@ -1199,7 +1199,7 @@ async def test_trailing_index_gap_keeps_skipped_original_characters():
 
 @pytest.mark.asyncio
 async def test_invalid_timestamp_indices_fall_back_to_text_alignment():
-    """Missing original text and unusable indices still assemble the spoken sentence."""
+    """Unusable indices still assemble the spoken sentence from provider text."""
     words = [
         _word("你", 0, 80),
         _word("好", 80, 160),
