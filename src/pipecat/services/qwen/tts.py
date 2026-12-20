@@ -140,32 +140,21 @@ def _timestamp_content(text: str) -> str:
     return "".join(ch for ch in text if ch.isalnum() or _single_unspaced_character(ch))
 
 
-def normalize_timestamp_words(
-    words: list[dict[str, Any]], original: str = "", start: int = 0
-) -> list[dict[str, Any]]:
-    """Split glued punctuation off character timestamps.
+def normalize_timestamp_words(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split glued punctuation off character timestamps when the sentence is unknown.
 
     Bailian may attach a mark to a neighbouring character, as in ``、的``,
-    ``，那``, or ``成。``. Character matching needs that character on its own.
-    When the spoken sentence is known, marks come from that sentence so a
-    provider-only symbol cannot enter the spoken text and a real comma stays
-    on the preceding character. Whole words such as ``你好`` and ``Hello``
-    stay intact. Punctuation-only tokens stay for
+    ``，那``, or ``成。``. This path drops those leading marks and keeps
+    trailing marks. Whole words such as ``你好`` and ``Hello`` stay intact.
+    Punctuation-only tokens stay for
     :func:`~pipecat.utils.text.word_timestamp_utils.merge_punct_tokens`.
 
     Args:
         words: Provider word objects for one sentence, in order.
-        original: Sentence sent for synthesis. Empty falls back to stripping
-            glued marks from each token.
-        start: Index in ``original`` where this batch begins. Later batches
-            continue from the position already matched.
 
     Returns:
         Word objects whose ``text`` is ready for timestamp matching.
     """
-    if original:
-        aligned, _ = _align_timestamp_words(words, original, start)
-        return aligned
     return _strip_glued_timestamp_marks(words)
 
 
