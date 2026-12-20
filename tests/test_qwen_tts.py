@@ -843,6 +843,24 @@ async def test_unmatched_sentence_index_strips_leading_timestamp_marks():
 
 
 @pytest.mark.asyncio
+async def test_leading_sentence_punctuation_is_kept():
+    """Punctuation at the start of the spoken sentence stays in the assembled text."""
+    words = [_word("你", 0, 80), _word("好", 80, 160), _word("。", 160, 200)]
+    provider = _FakeBailian(replies=[[b"\x00\x00" * 8, _sentence_end("", words, index=0)]])
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame("，你好。", append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == "，你好。"
+
+
+@pytest.mark.asyncio
 async def test_english_word_timestamps_keep_spaces_between_words():
     """Spaced English words must not take the per-character timestamp path."""
     provider = _FakeBailian(

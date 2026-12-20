@@ -201,11 +201,13 @@ def _align_timestamp_words(
         else:
             normalized.append(_copy_timestamp_word(word, content))
         pos = idx + len(content)
+    if not normalized:
+        return normalized, start
     suffix_start = pos
     while pos < len(original) and _is_timestamp_separator(original[pos]):
         pos += 1
     suffix = original[suffix_start:pos]
-    if normalized and suffix:
+    if suffix:
         last = normalized[-1]
         normalized[-1] = _copy_timestamp_word(last, str(last.get("text", "")) + suffix)
     return normalized, pos
