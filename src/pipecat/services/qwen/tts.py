@@ -192,6 +192,9 @@ def _restore_timestamp_words_from_original(
 ) -> list[dict[str, Any]]:
     """Replace provider token text with the matching span of ``original``.
 
+    Characters between one span and the next stay on the following token, so a
+    gap in the indices still keeps the original sentence.
+
     Args:
         words: Provider word objects whose indices already name spans of ``original``.
         original: Sentence text the indices refer to.
@@ -199,9 +202,8 @@ def _restore_timestamp_words_from_original(
     restored: list[dict[str, Any]] = []
     last_end = 0
     for word in words:
-        begin = int(word["begin_index"])
         end = int(word["end_index"])
-        restored.append(_copy_timestamp_word(word, original[begin:end]))
+        restored.append(_copy_timestamp_word(word, original[last_end:end]))
         last_end = end
     if restored and last_end < len(original):
         suffix = original[last_end:]
@@ -402,7 +404,7 @@ class _Deferred:
         context_id: Audio context the work applies to, when there is one.
         audio: PCM to append to that context.
         words: Word times to record for that context.
-        by_character: Whether those words are one unspaced character each.
+        by_character: Whether those words should be assembled without extra spaces.
         stop: Whether to append a stop frame to the context.
         remove: Whether to remove the context after the other work.
         error: Error text to report, when the event failed.
@@ -755,7 +757,7 @@ class QwenTTSService(WebsocketTTSService):
             base = session.sentence_offset_ms
             session.sentence_base_ms[index] = base
         seen = session.seen_words.get(index, 0)
-        original = str(output.get("original_text") or "").strip()
+        original = str(output.get("original_text") or "")
         if not original and index < len(session.sentence_texts):
             original = session.sentence_texts[index]
         if original and _timestamp_indices_usable(words, original):

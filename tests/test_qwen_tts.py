@@ -922,7 +922,15 @@ async def test_english_word_timestamps_keep_spaces_between_words():
         replies=[
             [
                 b"\x00\x00" * 8,
-                _sentence_end("", [_word("Hello", 0, 200), _word("world", 200, 500)], index=0),
+                _sentence_end(
+                    "",
+                    [
+                        _word("Hello", 0, 200, begin_index=0, end_index=5),
+                        _word("world", 200, 500, begin_index=6, end_index=11),
+                    ],
+                    index=0,
+                    original_text="Hello world.",
+                ),
             ]
         ]
     )
@@ -1027,8 +1035,68 @@ async def test_glued_period_indices_keep_original_sentence():
 
 
 @pytest.mark.asyncio
+async def test_leading_space_in_original_text_keeps_index_alignment():
+    """Timestamp indices still name the original sentence when it starts with a space."""
+    original = " 虾饺。"
+    words = [
+        _word("虾", 0, 80, begin_index=1, end_index=2),
+        _word("绞饺", 80, 200, begin_index=2, end_index=3),
+        _word("。", 200, 280, begin_index=3, end_index=4),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", words, index=0, original_text=original),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame("虾饺。", append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert "绞" not in spoken
+    assert " " not in spoken
+    assert spoken == "虾饺。"
+
+
+@pytest.mark.asyncio
+async def test_timestamp_index_gap_keeps_skipped_original_characters():
+    """A gap between timestamp spans still keeps the skipped original characters."""
+    original = "你好。"
+    words = [
+        _word("你", 0, 80, begin_index=0, end_index=1),
+        _word("。", 160, 200, begin_index=2, end_index=3),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", words, index=0, original_text=original),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame(original, append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == original
+
+
+@pytest.mark.asyncio
 async def test_invalid_timestamp_indices_fall_back_to_text_alignment():
-    """Unusable indices still assemble the spoken sentence from provider text."""
+    """Missing original text and unusable indices still assemble the spoken sentence."""
     words = [
         _word("你", 0, 80),
         _word("好", 80, 160),
@@ -1038,7 +1106,7 @@ async def test_invalid_timestamp_indices_fall_back_to_text_alignment():
         replies=[
             [
                 b"\x00\x00" * 8,
-                _sentence_end("", words, index=0, original_text="你好。"),
+                _sentence_end("", words, index=0),
             ]
         ]
     )
