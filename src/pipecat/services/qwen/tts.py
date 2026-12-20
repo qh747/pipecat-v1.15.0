@@ -123,6 +123,11 @@ def _single_unspaced_character(text: str) -> bool:
     return len(text) == 1 and _UNSPACED_CHAR.fullmatch(text) is not None
 
 
+def _original_uses_unspaced_script(original: str) -> bool:
+    """Whether ``original`` is written in a script that has no word spaces."""
+    return any(_single_unspaced_character(ch) for ch in original)
+
+
 def _is_timestamp_separator(ch: str) -> bool:
     """Whether ``ch`` is spacing or punctuation in a word-timestamp token."""
     return ch.isspace() or unicodedata.category(ch).startswith("P")
@@ -156,6 +161,54 @@ def normalize_timestamp_words(words: list[dict[str, Any]]) -> list[dict[str, Any
         Word objects whose ``text`` is ready for timestamp matching.
     """
     return _strip_glued_timestamp_marks(words)
+
+
+def _timestamp_indices_usable(words: list[dict[str, Any]], original: str) -> bool:
+    """Whether every word names a forward span of ``original``.
+
+    Args:
+        words: Provider word objects for one sentence, in order.
+        original: Sentence text the indices refer to.
+    """
+    if not original or not words:
+        return False
+    previous_end = 0
+    for word in words:
+        if "begin_index" not in word or "end_index" not in word:
+            return False
+        try:
+            begin = int(word["begin_index"])
+            end = int(word["end_index"])
+        except (TypeError, ValueError):
+            return False
+        if begin < previous_end or begin >= end or end > len(original):
+            return False
+        previous_end = end
+    return True
+
+
+def _restore_timestamp_words_from_original(
+    words: list[dict[str, Any]], original: str
+) -> list[dict[str, Any]]:
+    """Replace provider token text with the matching span of ``original``.
+
+    Args:
+        words: Provider word objects whose indices already name spans of ``original``.
+        original: Sentence text the indices refer to.
+    """
+    restored: list[dict[str, Any]] = []
+    last_end = 0
+    for word in words:
+        begin = int(word["begin_index"])
+        end = int(word["end_index"])
+        restored.append(_copy_timestamp_word(word, original[begin:end]))
+        last_end = end
+    if restored and last_end < len(original):
+        suffix = original[last_end:]
+        if suffix and all(_is_timestamp_separator(ch) for ch in suffix):
+            last = restored[-1]
+            restored[-1] = _copy_timestamp_word(last, str(last.get("text", "")) + suffix)
+    return restored
 
 
 def _align_timestamp_words(
@@ -702,8 +755,13 @@ class QwenTTSService(WebsocketTTSService):
             base = session.sentence_offset_ms
             session.sentence_base_ms[index] = base
         seen = session.seen_words.get(index, 0)
-        original = session.sentence_texts[index] if index < len(session.sentence_texts) else ""
-        if original:
+        original = str(output.get("original_text") or "").strip()
+        if not original and index < len(session.sentence_texts):
+            original = session.sentence_texts[index]
+        if original and _timestamp_indices_usable(words, original):
+            normalized = _restore_timestamp_words_from_original(words, original)
+            seen_normalized = seen
+        elif original:
             prefix, cursor = _align_timestamp_words(words[:seen], original)
             incoming, _ = _align_timestamp_words(words[seen:], original, cursor)
             normalized = prefix + incoming
@@ -719,7 +777,8 @@ class QwenTTSService(WebsocketTTSService):
         return _Deferred(
             context_id=session.context_id,
             words=times,
-            by_character=self._timestamps_by_character(normalized),
+            by_character=self._timestamps_by_character(normalized)
+            or _original_uses_unspaced_script(original),
         )
 
     def _on_task_failed(self, data: dict[str, Any]) -> _Deferred:

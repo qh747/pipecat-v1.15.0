@@ -34,21 +34,41 @@ from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregate
 from pipecat.utils.time import seconds_to_nanoseconds
 
 
-def _sentence_end(task_id: str, words: list[dict[str, Any]], *, index: int) -> dict[str, Any]:
+def _sentence_end(
+    task_id: str,
+    words: list[dict[str, Any]],
+    *,
+    index: int,
+    original_text: str | None = None,
+) -> dict[str, Any]:
     """Build a sentence-end event carrying word timestamps."""
+    output: dict[str, Any] = {
+        "type": "sentence-end",
+        "sentence": {"index": index, "words": words},
+    }
+    if original_text is not None:
+        output["original_text"] = original_text
     return {
         "header": {"task_id": task_id, "event": "result-generated"},
-        "payload": {
-            "output": {
-                "type": "sentence-end",
-                "sentence": {"index": index, "words": words},
-            }
-        },
+        "payload": {"output": output},
     }
 
 
-def _word(text: str, begin: int, end: int) -> dict[str, Any]:
-    return {"text": text, "begin_time": begin, "end_time": end, "begin_index": 0, "end_index": 1}
+def _word(
+    text: str,
+    begin: int,
+    end: int,
+    *,
+    begin_index: int = 0,
+    end_index: int = 1,
+) -> dict[str, Any]:
+    return {
+        "text": text,
+        "begin_time": begin,
+        "end_time": end,
+        "begin_index": begin_index,
+        "end_index": end_index,
+    }
 
 
 def _spoken(frames) -> str:
@@ -861,6 +881,41 @@ async def test_leading_sentence_punctuation_is_kept():
 
 
 @pytest.mark.asyncio
+async def test_timestamp_indices_restore_original_characters():
+    """A wrong provider character still follows the original sentence span."""
+    original = "虾饺，人均。"
+    words = [
+        _word("虾", 0, 80, begin_index=0, end_index=1),
+        _word("绞饺，", 80, 200, begin_index=1, end_index=3),
+        _word("人", 200, 280, begin_index=3, end_index=4),
+        _word("均", 280, 360, begin_index=4, end_index=5),
+        _word("。", 360, 400, begin_index=5, end_index=6),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", words, index=0, original_text=original),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame(original, append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert "绞" not in spoken
+    assert " " not in spoken
+    assert spoken == original
+    assert all(frame.includes_inter_frame_spaces for frame in frames)
+    assert all("绞" not in frame.text for frame in frames)
+
+
+@pytest.mark.asyncio
 async def test_english_word_timestamps_keep_spaces_between_words():
     """Spaced English words must not take the per-character timestamp path."""
     provider = _FakeBailian(
@@ -884,9 +939,41 @@ async def test_english_word_timestamps_keep_spaces_between_words():
 
 
 @pytest.mark.asyncio
+async def test_two_character_chinese_token_keeps_history_unspaced():
+    """A two-character Chinese timestamp still keeps the assembled sentence unspaced."""
+    original = "你好世界。"
+    words = [
+        _word("你好", 0, 200, begin_index=0, end_index=2),
+        _word("世界", 200, 400, begin_index=2, end_index=4),
+        _word("。", 400, 480, begin_index=4, end_index=5),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", words, index=0, original_text=original),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame(original, append_to_context=False), SleepFrame(sleep=0.4)],
+        service_kwargs={"settings": QwenTTSService.Settings(language="zh")},
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == original
+    assert all(frame.includes_inter_frame_spaces for frame in frames)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("language", ["zh", "ja", "th"])
 async def test_whole_words_are_not_character_timestamped(language: str):
-    """Whole words stay spaced. The language code does not force one character at a time."""
+    """Chinese whole-word timestamps keep the assembled sentence unspaced."""
     provider = _FakeBailian(
         replies=[
             [
@@ -904,7 +991,68 @@ async def test_whole_words_are_not_character_timestamped(language: str):
 
     frames = _text_frames(down)
     assert frames
-    assert all(not frame.includes_inter_frame_spaces for frame in frames)
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert "你好世界" in spoken
+    assert all(frame.includes_inter_frame_spaces for frame in frames)
+
+
+@pytest.mark.asyncio
+async def test_glued_period_indices_keep_original_sentence():
+    """A character timestamp that carries a trailing stop still spells the original sentence."""
+    original = "合成。"
+    words = [
+        _word("合", 0, 80, begin_index=0, end_index=1),
+        _word("成。", 80, 160, begin_index=1, end_index=2),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", words, index=0, original_text=original),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame(original, append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == original
+
+
+@pytest.mark.asyncio
+async def test_invalid_timestamp_indices_fall_back_to_text_alignment():
+    """Unusable indices still assemble the spoken sentence from provider text."""
+    words = [
+        _word("你", 0, 80),
+        _word("好", 80, 160),
+        _word("。", 160, 200),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", words, index=0, original_text="你好。"),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame("你好。", append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == "你好。"
 
 
 @pytest.mark.asyncio
