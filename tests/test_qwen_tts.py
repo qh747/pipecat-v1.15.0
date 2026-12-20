@@ -740,6 +740,109 @@ async def test_documented_punctuation_character_timestamps_keep_chinese_together
 
 
 @pytest.mark.asyncio
+async def test_original_enumeration_comma_is_kept_in_spoken_text():
+    """An enumeration comma that belongs to the spoken sentence stays in the assembled text."""
+    words = [
+        _word("我", 0, 60),
+        _word("想", 60, 120),
+        _word("吃", 120, 180),
+        _word("苹", 180, 240),
+        _word("果", 240, 300),
+        _word("、香", 300, 380),
+        _word("蕉", 380, 460),
+        _word("。", 460, 520),
+    ]
+    provider = _FakeBailian(replies=[[b"\x00\x00" * 8, _sentence_end("", words, index=0)]])
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame("我想吃苹果、香蕉。", append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    assert all(frame.includes_inter_frame_spaces for frame in frames)
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == "我想吃苹果、香蕉。"
+
+
+@pytest.mark.asyncio
+async def test_later_word_batch_keeps_comma_from_original_sentence():
+    """A later word list for the same sentence still keeps punctuation from the original."""
+    first = [_word("好", 0, 80), _word("、的", 80, 160)]
+    second = [
+        _word("好", 0, 80),
+        _word("、的", 80, 160),
+        _word("，那", 160, 240),
+        _word("我", 240, 320),
+        _word("就", 320, 400),
+        _word("先", 400, 480),
+        _word("退", 480, 560),
+        _word("下", 560, 640),
+        _word("了", 640, 720),
+        _word("。", 720, 800),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", first, index=0),
+                _sentence_end("", second, index=0),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [
+            TTSSpeakFrame("好的，那我就先退下了。", append_to_context=False),
+            SleepFrame(sleep=0.4),
+        ],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    assert all(frame.includes_inter_frame_spaces for frame in frames)
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == "好的，那我就先退下了。"
+
+
+@pytest.mark.asyncio
+async def test_unmatched_sentence_index_strips_leading_timestamp_marks():
+    """Without the spoken sentence, leading marks are dropped and not restored."""
+    words = [
+        _word("好", 0, 80),
+        _word("、的", 80, 160),
+        _word("，那", 160, 240),
+        _word("我", 240, 320),
+        _word("就", 320, 400),
+        _word("先", 400, 480),
+        _word("退", 480, 560),
+        _word("下", 560, 640),
+        _word("了", 640, 720),
+        _word("。", 720, 800),
+    ]
+    provider = _FakeBailian(replies=[[b"\x00\x00" * 8, _sentence_end("", words, index=1)]])
+
+    _, down, _, _ = await _run(
+        provider,
+        [
+            TTSSpeakFrame("好的，那我就先退下了。", append_to_context=False),
+            SleepFrame(sleep=0.4),
+        ],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert "、" not in spoken
+    assert spoken == "好的那我就先退下了。"
+
+
+@pytest.mark.asyncio
 async def test_english_word_timestamps_keep_spaces_between_words():
     """Spaced English words must not take the per-character timestamp path."""
     provider = _FakeBailian(

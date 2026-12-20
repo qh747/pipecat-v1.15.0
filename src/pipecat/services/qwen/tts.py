@@ -141,7 +141,7 @@ def _timestamp_content(text: str) -> str:
 
 
 def normalize_timestamp_words(
-    words: list[dict[str, Any]], original: str = ""
+    words: list[dict[str, Any]], original: str = "", start: int = 0
 ) -> list[dict[str, Any]]:
     """Split glued punctuation off character timestamps.
 
@@ -157,19 +157,24 @@ def normalize_timestamp_words(
         words: Provider word objects for one sentence, in order.
         original: Sentence sent for synthesis. Empty falls back to stripping
             glued marks from each token.
+        start: Index in ``original`` where this batch begins. Later batches
+            continue from the position already matched.
 
     Returns:
         Word objects whose ``text`` is ready for timestamp matching.
     """
     if original:
-        return _align_timestamp_words(words, original)
+        aligned, _ = _align_timestamp_words(words, original, start)
+        return aligned
     return _strip_glued_timestamp_marks(words)
 
 
-def _align_timestamp_words(words: list[dict[str, Any]], original: str) -> list[dict[str, Any]]:
+def _align_timestamp_words(
+    words: list[dict[str, Any]], original: str, start: int = 0
+) -> tuple[list[dict[str, Any]], int]:
     """Rebuild token text from ``original``, keeping provider timings."""
     normalized: list[dict[str, Any]] = []
-    pos = 0
+    pos = start
     for word in words:
         text = str(word.get("text", "")).strip()
         if not text:
@@ -196,11 +201,14 @@ def _align_timestamp_words(words: list[dict[str, Any]], original: str) -> list[d
         else:
             normalized.append(_copy_timestamp_word(word, content))
         pos = idx + len(content)
-    suffix = original[pos:]
-    if normalized and suffix and all(_is_timestamp_separator(ch) for ch in suffix):
+    suffix_start = pos
+    while pos < len(original) and _is_timestamp_separator(original[pos]):
+        pos += 1
+    suffix = original[suffix_start:pos]
+    if normalized and suffix:
         last = normalized[-1]
         normalized[-1] = _copy_timestamp_word(last, str(last.get("text", "")) + suffix)
-    return normalized
+    return normalized, pos
 
 
 def _strip_glued_timestamp_marks(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -704,8 +712,14 @@ class QwenTTSService(WebsocketTTSService):
             session.sentence_base_ms[index] = base
         seen = session.seen_words.get(index, 0)
         original = session.sentence_texts[index] if index < len(session.sentence_texts) else ""
-        normalized = normalize_timestamp_words(words, original)
-        seen_normalized = len(normalize_timestamp_words(words[:seen], original))
+        if original:
+            prefix, cursor = _align_timestamp_words(words[:seen], original)
+            incoming, _ = _align_timestamp_words(words[seen:], original, cursor)
+            normalized = prefix + incoming
+            seen_normalized = len(prefix)
+        else:
+            normalized = normalize_timestamp_words(words)
+            seen_normalized = len(normalize_timestamp_words(words[:seen]))
         times = offset_word_times(normalized, received_ms=base, seen=seen_normalized)
         session.seen_words[index] = len(words)
         session.sentence_offset_ms = session.received_audio_ms
