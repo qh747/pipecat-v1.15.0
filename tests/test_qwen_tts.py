@@ -788,6 +788,48 @@ async def test_original_enumeration_comma_is_kept_in_spoken_text():
 
 
 @pytest.mark.asyncio
+async def test_later_indexed_word_batch_does_not_repeat_original_text():
+    """A later indexed word list for the same sentence does not repeat unspoken original text."""
+    original = "好的，那我就先退下了。"
+    first = [
+        _word("好", 0, 80, begin_index=0, end_index=1),
+        _word("的", 80, 160, begin_index=1, end_index=2),
+    ]
+    second = [
+        _word("好", 0, 80, begin_index=0, end_index=1),
+        _word("的", 80, 160, begin_index=1, end_index=2),
+        _word("那", 160, 240, begin_index=3, end_index=4),
+        _word("我", 240, 320, begin_index=4, end_index=5),
+        _word("就", 320, 400, begin_index=5, end_index=6),
+        _word("先", 400, 480, begin_index=6, end_index=7),
+        _word("退", 480, 560, begin_index=7, end_index=8),
+        _word("下", 560, 640, begin_index=8, end_index=9),
+        _word("了", 640, 720, begin_index=9, end_index=10),
+        _word("。", 720, 800, begin_index=10, end_index=11),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", first, index=0, original_text=original),
+                _sentence_end("", second, index=0, original_text=original),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame(original, append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == original
+
+
+@pytest.mark.asyncio
 async def test_later_word_batch_keeps_comma_from_original_sentence():
     """A later word list for the same sentence still keeps punctuation from the original."""
     first = [_word("好", 0, 80), _word("、的", 80, 160)]
@@ -1121,7 +1163,6 @@ async def test_trailing_index_gap_keeps_skipped_original_characters():
     spoken = _spoken(down)
     assert " " not in spoken
     assert spoken == original
-    assert any("好世界" in frame.text for frame in frames)
 
 
 @pytest.mark.asyncio
