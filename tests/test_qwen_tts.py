@@ -1095,6 +1095,36 @@ async def test_timestamp_index_gap_keeps_skipped_original_characters():
 
 
 @pytest.mark.asyncio
+async def test_trailing_index_gap_keeps_skipped_original_characters():
+    """Characters after the last timestamp span still stay in the restored sentence."""
+    original = "你好世界"
+    words = [
+        _word("你", 0, 80, begin_index=0, end_index=1),
+        _word("好", 80, 160, begin_index=1, end_index=2),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", words, index=0, original_text=original),
+            ]
+        ]
+    )
+
+    _, down, _, _ = await _run(
+        provider,
+        [TTSSpeakFrame(original, append_to_context=False), SleepFrame(sleep=0.4)],
+    )
+
+    frames = _text_frames(down)
+    assert frames
+    spoken = _spoken(down)
+    assert " " not in spoken
+    assert spoken == original
+    assert any("好世界" in frame.text for frame in frames)
+
+
+@pytest.mark.asyncio
 async def test_invalid_timestamp_indices_fall_back_to_text_alignment():
     """Missing original text and unusable indices still assemble the spoken sentence."""
     words = [

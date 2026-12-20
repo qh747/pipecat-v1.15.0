@@ -192,8 +192,8 @@ def _restore_timestamp_words_from_original(
 ) -> list[dict[str, Any]]:
     """Replace provider token text with the matching span of ``original``.
 
-    Characters between one span and the next stay on the following token, so a
-    gap in the indices still keeps the original sentence.
+    Characters between one span and the next stay on the following token.
+    Characters after the last span stay on the last token.
 
     Args:
         words: Provider word objects whose indices already name spans of ``original``.
@@ -206,10 +206,8 @@ def _restore_timestamp_words_from_original(
         restored.append(_copy_timestamp_word(word, original[last_end:end]))
         last_end = end
     if restored and last_end < len(original):
-        suffix = original[last_end:]
-        if suffix and all(_is_timestamp_separator(ch) for ch in suffix):
-            last = restored[-1]
-            restored[-1] = _copy_timestamp_word(last, str(last.get("text", "")) + suffix)
+        last = restored[-1]
+        restored[-1] = _copy_timestamp_word(last, str(last.get("text", "")) + original[last_end:])
     return restored
 
 
