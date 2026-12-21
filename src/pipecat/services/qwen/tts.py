@@ -163,6 +163,41 @@ def normalize_timestamp_words(words: list[dict[str, Any]]) -> list[dict[str, Any
     return _strip_glued_timestamp_marks(words)
 
 
+def _sentence_local_timestamp_indices(
+    words: list[dict[str, Any]], sentence_index: int
+) -> list[dict[str, Any]]:
+    """Return word objects whose indices are offsets into the current sentence.
+
+    Later sentences in one synthesis session may number ``begin_index`` and
+    ``end_index`` from the start of the turn. When ``sentence_index`` is not 0
+    and the first word does not start at 0, every index is shifted back by that
+    first ``begin_index``.
+
+    Args:
+        words: Provider word objects for one sentence, in order.
+        sentence_index: Bailian sentence index for this word list.
+    """
+    if sentence_index == 0 or not words or "begin_index" not in words[0]:
+        return words
+    try:
+        offset = int(words[0]["begin_index"])
+    except (TypeError, ValueError):
+        return words
+    if offset == 0:
+        return words
+
+    rebased: list[dict[str, Any]] = []
+    for word in words:
+        copied = dict(word)
+        try:
+            copied["begin_index"] = int(copied["begin_index"]) - offset
+            copied["end_index"] = int(copied["end_index"]) - offset
+        except (KeyError, TypeError, ValueError):
+            return words
+        rebased.append(copied)
+    return rebased
+
+
 def _timestamp_indices_usable(words: list[dict[str, Any]], original: str) -> bool:
     """Whether every word names a forward span of ``original``.
 
@@ -773,6 +808,7 @@ class QwenTTSService(WebsocketTTSService):
         if not words:
             return _Deferred()
         index = int(sentence.get("index") or 0)
+        words = _sentence_local_timestamp_indices(words, index)
         base = session.sentence_base_ms.get(index)
         if base is None:
             base = session.sentence_offset_ms

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from loguru import logger
 from websockets.asyncio.server import serve
 
 from pipecat.frames.frames import (
@@ -1224,6 +1225,61 @@ async def test_invalid_timestamp_indices_fall_back_to_text_alignment():
     spoken = _spoken(down)
     assert " " not in spoken
     assert spoken == "你好。"
+
+
+@pytest.mark.asyncio
+async def test_later_sentence_cumulative_indices_restore_original_characters():
+    """A later sentence with turn-cumulative indices still follows the original characters."""
+    first = "肉夹馍。"
+    second = "我要肉夹馍。"
+    first_words = [
+        _word("肉", 0, 80, begin_index=0, end_index=1),
+        _word("夹", 80, 160, begin_index=1, end_index=2),
+        _word("膜", 160, 240, begin_index=2, end_index=3),
+        _word("。", 240, 320, begin_index=3, end_index=4),
+    ]
+    second_words = [
+        _word("我", 0, 80, begin_index=4, end_index=5),
+        _word("要", 80, 160, begin_index=5, end_index=6),
+        _word("肉", 160, 240, begin_index=6, end_index=7),
+        _word("夹", 240, 320, begin_index=7, end_index=8),
+        _word("膜", 320, 400, begin_index=8, end_index=9),
+        _word("。", 400, 480, begin_index=9, end_index=10),
+    ]
+    provider = _FakeBailian(
+        replies=[
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", first_words, index=0, original_text=first),
+            ],
+            [
+                b"\x00\x00" * 8,
+                _sentence_end("", second_words, index=1, original_text=second),
+            ],
+        ]
+    )
+    warnings: list[str] = []
+    handler_id = logger.add(
+        lambda message: warnings.append(str(message)), level="WARNING", format="{message}"
+    )
+
+    try:
+        _, down, _, _ = await _run(
+            provider,
+            [
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(first + second),
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=0.6),
+            ],
+        )
+    finally:
+        logger.remove(handler_id)
+
+    spoken = _spoken(down)
+    assert "膜" not in spoken
+    assert spoken == first + second
+    assert not [message for message in warnings if "Dropping word" in message]
 
 
 @pytest.mark.asyncio
