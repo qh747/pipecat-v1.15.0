@@ -958,12 +958,12 @@ async def test_leading_sentence_punctuation_is_kept():
 @pytest.mark.asyncio
 async def test_timestamp_indices_restore_original_characters():
     """A wrong provider character still follows the original sentence span."""
-    original = "虾饺，人均。"
+    original = "你好，世界。"
     words = [
-        _word("虾", 0, 80, begin_index=0, end_index=1),
-        _word("绞饺，", 80, 200, begin_index=1, end_index=3),
-        _word("人", 200, 280, begin_index=3, end_index=4),
-        _word("均", 280, 360, begin_index=4, end_index=5),
+        _word("你", 0, 80, begin_index=0, end_index=1),
+        _word("号，", 80, 200, begin_index=1, end_index=3),
+        _word("世", 200, 280, begin_index=3, end_index=4),
+        _word("界", 280, 360, begin_index=4, end_index=5),
         _word("。", 360, 400, begin_index=5, end_index=6),
     ]
     provider = _FakeBailian(
@@ -983,11 +983,11 @@ async def test_timestamp_indices_restore_original_characters():
     frames = _text_frames(down)
     assert frames
     spoken = _spoken(down)
-    assert "绞" not in spoken
+    assert "号" not in spoken
     assert " " not in spoken
     assert spoken == original
     assert all(frame.includes_inter_frame_spaces for frame in frames)
-    assert all("绞" not in frame.text for frame in frames)
+    assert all("号" not in frame.text for frame in frames)
 
 
 @pytest.mark.asyncio
@@ -1112,10 +1112,10 @@ async def test_glued_period_indices_keep_original_sentence():
 @pytest.mark.asyncio
 async def test_leading_space_in_original_text_keeps_index_alignment():
     """Timestamp indices still name the original sentence when it starts with a space."""
-    original = " 虾饺。"
+    original = " 你好。"
     words = [
-        _word("虾", 0, 80, begin_index=1, end_index=2),
-        _word("绞饺", 80, 200, begin_index=2, end_index=3),
+        _word("你", 0, 80, begin_index=1, end_index=2),
+        _word("号", 80, 200, begin_index=2, end_index=3),
         _word("。", 200, 280, begin_index=3, end_index=4),
     ]
     provider = _FakeBailian(
@@ -1129,15 +1129,15 @@ async def test_leading_space_in_original_text_keeps_index_alignment():
 
     _, down, _, _ = await _run(
         provider,
-        [TTSSpeakFrame("虾饺。", append_to_context=False), SleepFrame(sleep=0.4)],
+        [TTSSpeakFrame("你好。", append_to_context=False), SleepFrame(sleep=0.4)],
     )
 
     frames = _text_frames(down)
     assert frames
     spoken = _spoken(down)
-    assert "绞" not in spoken
+    assert "号" not in spoken
     assert " " not in spoken
-    assert spoken == "虾饺。"
+    assert spoken == "你好。"
 
 
 @pytest.mark.asyncio
@@ -1230,21 +1230,18 @@ async def test_invalid_timestamp_indices_fall_back_to_text_alignment():
 @pytest.mark.asyncio
 async def test_later_sentence_cumulative_indices_restore_original_characters():
     """A later sentence with turn-cumulative indices still follows the original characters."""
-    first = "肉夹馍。"
-    second = "我要肉夹馍。"
+    first = "你好。"
+    second = "今天好。"
     first_words = [
-        _word("肉", 0, 80, begin_index=0, end_index=1),
-        _word("夹", 80, 160, begin_index=1, end_index=2),
-        _word("膜", 160, 240, begin_index=2, end_index=3),
-        _word("。", 240, 320, begin_index=3, end_index=4),
+        _word("你", 0, 80, begin_index=0, end_index=1),
+        _word("号", 80, 160, begin_index=1, end_index=2),
+        _word("。", 160, 240, begin_index=2, end_index=3),
     ]
     second_words = [
-        _word("我", 0, 80, begin_index=4, end_index=5),
-        _word("要", 80, 160, begin_index=5, end_index=6),
-        _word("肉", 160, 240, begin_index=6, end_index=7),
-        _word("夹", 240, 320, begin_index=7, end_index=8),
-        _word("膜", 320, 400, begin_index=8, end_index=9),
-        _word("。", 400, 480, begin_index=9, end_index=10),
+        _word("今", 0, 80, begin_index=3, end_index=4),
+        _word("天", 80, 160, begin_index=4, end_index=5),
+        _word("号", 160, 240, begin_index=5, end_index=6),
+        _word("。", 240, 320, begin_index=6, end_index=7),
     ]
     provider = _FakeBailian(
         replies=[
@@ -1277,7 +1274,7 @@ async def test_later_sentence_cumulative_indices_restore_original_characters():
         logger.remove(handler_id)
 
     spoken = _spoken(down)
-    assert "膜" not in spoken
+    assert "号" not in spoken
     assert spoken == first + second
     assert not [message for message in warnings if "Dropping word" in message]
 

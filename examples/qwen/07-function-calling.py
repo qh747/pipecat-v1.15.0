@@ -302,7 +302,7 @@ def _restaurant_tool(recommended_names: set[str]):
 
         Args:
             location: 地点，可以是城市、区、商圈或地标，例如“北京”或“王府井”。
-            cuisine: 可选的菜系或口味，例如“川菜”“烤鸭”“西安小吃”“咖啡”。
+            cuisine: 可选的菜系或口味，例如“清淡”“辣”。
             exclude: 可选。已经推荐过、这次需要避开的店名。可以是一个店名、用逗号或顿号分开的多个店名，或店名列表。
             count: 这次要返回的店数，默认 1，最多 5。用户要多家时一次查完。
         """
@@ -406,10 +406,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
                 "你是一个语音对话中的有用助手。"
                 "你的回答将被大声说出，因此避免使用表情符号、项目符号或其他无法朗读的格式。"
                 "以富有创意、实事求是、有帮助且简短的方式回应用户所说的话。"
-                "用户询问天气时必须调用 get_current_weather，询问吃饭、餐厅、快餐或咖啡时必须调用 get_restaurant_recommendation。"
-                "只根据工具返回的结果回答。工具返回 error 时，如实告诉用户暂时查不到或需要确认地点，不要猜测天气或店名。"
-                "用户要多家餐厅时，用一次 get_restaurant_recommendation 查完，并设置 count。"
-                "用户问西安小吃时，把 cuisine 设为西安小吃。"
             ),
         ),
     )
