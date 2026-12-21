@@ -401,7 +401,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         workspace_id=os.environ["QWEN_WORKSPACE_ID"],
         region="cn-beijing",
         settings=QwenLLMService.Settings(
-            model="qwen-plus",
+            model="qwen4-max",
             system_instruction=(
                 "你是一个语音对话中的有用助手。"
                 "你的回答将被大声说出，因此避免使用表情符号、项目符号或其他无法朗读的格式。"
