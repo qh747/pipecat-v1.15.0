@@ -36,9 +36,10 @@ class QwenLLMSettings(BaseOpenAILLMService.Settings):
     Parameters:
         enable_thinking: Whether the model thinks before it answers. Off by
             default, so the model answers immediately. A model that refuses to
-            disable thinking needs this set to ``True``. When thinking is on,
-            the thought is sent back on the next turn and billed as input
-            tokens.
+            disable thinking needs this set to ``True``. An
+            ``extra_body.enable_thinking`` value wins over this setting. When
+            thinking is on, the thought is sent back on the next turn and
+            billed as input tokens.
         enable_search: Whether the model may search the web before answering.
             Off by default. When on, Bailian decides whether a query needs
             search. Search adds latency and input tokens.
@@ -56,7 +57,7 @@ class QwenLLMService(OpenAILLMService):
     The API key must belong to the same region. When ``base_url`` is set, that
     URL is used instead; ``workspace_id`` is still required.
 
-    Thinking is off unless ``enable_thinking`` is set. When it is on, the
+    Thinking is off unless the request enables it. When it is on, the
     model's thought is sent back on the assistant message of the next turn,
     where it is billed as input tokens.
 
@@ -201,13 +202,30 @@ class QwenLLMService(OpenAILLMService):
         self._merge_extra_body(params, {"enable_search": self._settings.enable_search})
         return params
 
+    def _thinking_enabled(self) -> bool:
+        """Whether this request asks the model to think.
+
+        ``extra_body.enable_thinking`` wins when it is present. Otherwise
+        ``Settings.enable_thinking`` decides. When that setting is not true
+        and ``use_provider_thinking_default`` is true, the request omits the
+        field and the model may think.
+        """
+        extra_body = self._settings.extra.get("extra_body")
+        if isinstance(extra_body, Mapping) and "enable_thinking" in extra_body:
+            return extra_body.get("enable_thinking") is True
+        if self._settings.enable_thinking is True:
+            return True
+        return assert_given(self._settings.use_provider_thinking_default)
+
     async def get_chat_completions(self, context: LLMContext) -> AsyncIterator[ChatCompletionChunk]:
         """Return the chat completion stream.
 
         With thinking off, the parent stream is returned unchanged; the parent
         loop speaks ``delta.content`` and reasoning text is ignored. With
         thinking on, ``reasoning_content`` is pushed as thought frames before
-        that loop runs.
+        that loop runs. Thinking is on when the request's effective
+        ``enable_thinking`` is true, including an ``extra_body`` override,
+        and when the request leaves thinking at Qwen's default.
 
         Args:
             context: The LLM context for the completion request.
@@ -216,7 +234,7 @@ class QwenLLMService(OpenAILLMService):
             The chat completion stream.
         """
         stream = await super().get_chat_completions(context)
-        if self._settings.enable_thinking is not True:
+        if not self._thinking_enabled():
             return stream
         return self._handle_reasoning_content(stream)
 

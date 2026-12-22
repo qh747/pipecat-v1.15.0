@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
 )
 from pipecat.services.qwen.stt import QwenSTTService
@@ -512,3 +513,53 @@ async def test_handshake_401_is_permanent():
 
     assert not service.is_usable
     assert any(isinstance(f, ErrorFrame) for f in up)
+
+
+@pytest.mark.asyncio
+async def test_extra_only_settings_update_keeps_the_session():
+    """Updating extra leaves the ASR session in place, because run-task is unchanged."""
+    provider = _FakeBailian()
+
+    async with serve(
+        provider.handle, "127.0.0.1", 0, process_request=provider.process_request
+    ) as server:
+        port = server.sockets[0].getsockname()[1]
+        service = _service(port)
+        await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.2),
+                STTUpdateSettingsFrame(delta=QwenSTTService.Settings(extra={"note": "keep"})),
+                SleepFrame(sleep=0.2),
+            ],
+        )
+
+    assert service._settings.extra == {"note": "keep"}
+    assert len(provider.connections) == 1
+
+
+@pytest.mark.asyncio
+async def test_vad_model_settings_update_reconnects_with_the_new_payload():
+    """Changing a run-task parameter starts a new ASR session with that value."""
+    provider = _FakeBailian()
+
+    async with serve(
+        provider.handle, "127.0.0.1", 0, process_request=provider.process_request
+    ) as server:
+        port = server.sockets[0].getsockname()[1]
+        service = _service(port)
+        await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.2),
+                STTUpdateSettingsFrame(delta=QwenSTTService.Settings(vad_model="near_meeting_16k")),
+                SleepFrame(sleep=0.2),
+            ],
+        )
+
+    assert len(provider.connections) == 2
+    first = provider.connections[0]["run_task"]
+    second = provider.connections[1]["run_task"]
+    assert first["payload"]["parameters"]["vad_model"] == "far_field_meeting_16k"
+    assert second["payload"]["parameters"]["vad_model"] == "near_meeting_16k"
+    assert first["header"]["task_id"] != second["header"]["task_id"]

@@ -91,8 +91,8 @@ _FINISH_TIMEOUT = 2.0
 class QwenSTTSettings(STTSettings):
     """Settings for :class:`QwenSTTService`.
 
-    Every field is a connection-level parameter sent in ``run-task``, so
-    changing one reconnects the session.
+    Fields that ``run-task`` sends are connection-level, so changing one
+    reconnects the session. ``extra`` is stored and is not sent.
 
     Parameters:
         keep_dialect: Keep dialect expressions in the transcript instead of
@@ -531,7 +531,7 @@ class QwenSTTService(WebsocketSTTService):
             await self.push_error(f"{self}: failed to update context: {e}", exception=e)
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
-        """Apply a settings delta and reconnect when a session parameter changed.
+        """Apply a settings delta and reconnect when the ``run-task`` payload changed.
 
         Args:
             delta: The settings delta to apply.
@@ -539,8 +539,9 @@ class QwenSTTService(WebsocketSTTService):
         Returns:
             The changed fields, mapped to their previous values.
         """
+        previous_payload = self._build_run_task()["payload"]
         changed = await super()._update_settings(delta)
-        if changed:
+        if changed and self._build_run_task()["payload"] != previous_payload:
             await self._request_reconnect()
         return changed
 

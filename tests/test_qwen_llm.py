@@ -429,3 +429,70 @@ async def test_thinking_off_ignores_reasoning_content():
     pushed = await _run_stream(service, stream)
 
     assert _frame_kinds(pushed) == [("spoken", "The answer")]
+
+
+@pytest.mark.asyncio
+async def test_extra_body_thinking_on_pushes_thought_frames():
+    """Thinking turned on in extra_body still becomes thought frames, then spoken text."""
+    service = _service(
+        settings=QwenLLMService.Settings(extra={"extra_body": {"enable_thinking": True}})
+    )
+    stream = _FakeStream(
+        [
+            _chunk(reasoning_content="Let me think"),
+            _chunk(content="The answer"),
+        ]
+    )
+
+    pushed = await _run_stream(service, stream)
+
+    assert _frame_kinds(pushed) == [
+        ("start", True, "qwen"),
+        ("text", "Let me think"),
+        "end",
+        ("spoken", "The answer"),
+    ]
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_extra_body_thinking_off_ignores_reasoning_content():
+    """Thinking turned off in extra_body ignores reasoning even when the setting is on."""
+    service = _service(
+        settings=QwenLLMService.Settings(
+            enable_thinking=True,
+            extra={"extra_body": {"enable_thinking": False}},
+        )
+    )
+    stream = _FakeStream(
+        [
+            _chunk(reasoning_content="Let me think"),
+            _chunk(content="The answer"),
+        ]
+    )
+
+    pushed = await _run_stream(service, stream)
+
+    assert _frame_kinds(pushed) == [("spoken", "The answer")]
+
+
+@pytest.mark.asyncio
+async def test_provider_thinking_default_pushes_thought_frames():
+    """When the request leaves thinking to the model, reasoning still becomes thought frames."""
+    service = _service(settings=QwenLLMService.Settings(use_provider_thinking_default=True))
+    stream = _FakeStream(
+        [
+            _chunk(reasoning_content="Let me think"),
+            _chunk(content="The answer"),
+        ]
+    )
+
+    pushed = await _run_stream(service, stream)
+
+    assert _frame_kinds(pushed) == [
+        ("start", True, "qwen"),
+        ("text", "Let me think"),
+        "end",
+        ("spoken", "The answer"),
+    ]
+    assert stream.closed
